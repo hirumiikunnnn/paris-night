@@ -60,12 +60,12 @@ async function measure(page, png, boxes) {
   }, { b64: png.toString('base64'), boxes });
 }
 
-// Pixels differing by more than 8/255 in any channel (determinism checks require 0).
+// Pixels that differ at all in any channel (determinism checks require 0).
 async function diffCount(page, a, b) {
   return page.evaluate(async ([x, y]) => {
     const load = async (b64) => { const i = new Image(); i.src = 'data:image/png;base64,' + b64; await i.decode(); const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const g = c.getContext('2d'); g.drawImage(i, 0, 0); return g.getImageData(0, 0, i.width, i.height).data; };
     const [p, q] = [await load(x), await load(y)]; if (p.length !== q.length) return -1;
-    let n = 0; for (let i = 0; i < p.length; i += 4) if (Math.abs(p[i] - q[i]) > 8 || Math.abs(p[i + 1] - q[i + 1]) > 8 || Math.abs(p[i + 2] - q[i + 2]) > 8) n++;
+    let n = 0; for (let i = 0; i < p.length; i += 4) if (p[i] !== q[i] || p[i + 1] !== q[i + 1] || p[i + 2] !== q[i + 2]) n++;
     return n;
   }, [a.toString('base64'), b.toString('base64')]);
 }
@@ -126,7 +126,7 @@ try {
   {
     const a = await open('?t=8'); const pa = await a.page.screenshot(); await a.ctx.close();
     const b = await open('?t=8'); const pb = await b.page.screenshot(); const n = await diffCount(b.page, pa, pb); await b.ctx.close();
-    check('?t=8 deterministic', n === 0, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
+    check('?t=8 deterministic', n === 0, `${n} pixels differ${pa.equals(pb) ? ' (bit-identical)' : ''}`);
   }
 
   // reduced motion -> fully lit still
@@ -298,7 +298,7 @@ try {
     const b = await open('?t=600'); const pb = await b.page.screenshot({ path: path.join(SHOTS, 'seek-600.png') }); const n = await diffCount(b.page, pa, pb); await b.ctx.close();
     check('?t=1e9 clamped to 600', ta.t === 600, `paris.time ${ta.t}`);
     check('long seek is fast', ta.cpu < 500, `first frame ${ta.cpu.toFixed(0)} ms`);
-    check('long seek deterministic', n === 0, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
+    check('long seek deterministic', n === 0, `${n} pixels differ${pa.equals(pb) ? ' (bit-identical)' : ''}`);
   }
 
   // mobile layout sanity

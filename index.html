@@ -488,9 +488,9 @@ function allocBuffers(cols, rows) {
 }
 
 // Parallax offsets (grid cells) per depth; the background is drawn with one cell of overscan so a shift never
-// exposes an edge. Depths: stars 0.15, background 0.35, girl 0.75, flowers 1.
+// exposes an edge. Depths: background 0.35, girl 0.75, flowers 1; stars stay fixed like a real sky.
 const par = { x: 0, y: 0, tx: 0, ty: 0 };
-const DEPTH = { stars: 0.15, bg: 0.35, girl: 0.75, flowers: 1 };
+const DEPTH = { bg: 0.35, girl: 0.75, flowers: 1 };
 function bgMat(k) { // [scale, tx, ty] for the background at target scale k (1 scene, 0.5 bloom)
   const sc = 1 + 2 / L.cols;
   return [sc, L.cols * k * (1 - sc) / 2 + par.x * DEPTH.bg * k, L.rows * k * (1 - sc) / 2 + par.y * DEPTH.bg * k];
@@ -601,7 +601,7 @@ function composeFrame(t) {
   if (top > 0) sctx.drawImage(L.sky, 0, 0);
   sctx.drawImage(L.off, 0, top); if (L.bot > 0) sctx.drawImage(L.terrace, 0, top + ri);
   const sa = sstep(0.2, 1.4, t);
-  sctx.setTransform(1, 0, 0, 1, Math.round(par.x * DEPTH.stars), Math.round(par.y * DEPTH.stars)); // whole cells: no smear
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
   if (sa > 0) for (const [x, y, b, ph, sp] of L.stars) { sctx.globalAlpha = sa * b * (0.6 + 0.4 * Math.sin(t * sp + ph)); sctx.fillStyle = '#dfe6ff'; sctx.fillRect(x, y, 1, 1); }
   sctx.globalAlpha = 1;
   drawShooting(sctx, t, 1);
@@ -689,7 +689,7 @@ function drawShooting(ctx, t, k) {
   const sch = activeShooting(t);
   if (!sch && !wishes.length) return;
   const s = L.s * k;
-  ctx.setTransform(s, 0, 0, s, Math.round(par.x * DEPTH.stars) * k, Math.round(par.y * DEPTH.stars) * k);
+  ctx.setTransform(s, 0, 0, s, 0, 0);
   ctx.globalCompositeOperation = 'lighter'; ctx.lineCap = 'round';
   if (sch) drawStar(ctx, sch[0], sch[1], k < 1);
   for (let i = wishes.length - 1; i >= 0; i--) {
@@ -961,40 +961,45 @@ function tap(x, y) { // scene design coords
   invalidate(false);
 }
 
-// Tilt: device axes rotated into screen axes, low-passed, re-based on rotation; x gain fades near upright where
-// gamma flips sign.
+// Tilt: gravity vector from beta/gamma, projected onto the screen axes for the current orientation (continuous in
+// every orientation), low-passed and re-based on rotation; the x gain fades as the screen nears upright.
 let tiltOn = false, tiltBase = null, tiltX = 0, tiltY = 0, listening = false, tiltAsked = false;
 const screenAngle = () => (screen.orientation && typeof screen.orientation.angle === 'number' ? screen.orientation.angle : (window.orientation || 0));
+const D2R = Math.PI / 180, TILT_FULL = Math.sin(25 * D2R);       // ~25 degrees of tilt = full parallax
 function onTilt(e) {
   if (e.gamma == null || e.beta == null || held()) return;
-  const ang = ((screenAngle() % 360) + 360) % 360;
-  let x = e.gamma, y = e.beta;
-  if (ang === 90) { x = e.beta; y = -e.gamma; } else if (ang === 270) { x = -e.beta; y = e.gamma; } else if (ang === 180) { x = -e.gamma; y = -e.beta; }
-  if (ang === 0 || ang === 180) x *= 1 - sstep(70, 90, Math.abs(e.beta));
-  if (tiltBase == null) tiltBase = y;
-  tiltBase += (y - tiltBase) * 0.002;                               // slowly re-centre on how the phone is held
-  tiltX += (x - tiltX) * 0.25; tiltY += (y - tiltBase - tiltY) * 0.25;
-  par.tx = -clamp(tiltX / 25, -1, 1) * PAR_MAX; par.ty = -clamp(tiltY / 25, -1, 1) * PAR_MAX;
+  const b = e.beta * D2R, g = e.gamma * D2R, th = screenAngle() * D2R;
+  const gx = Math.cos(b) * Math.sin(g), gy = Math.sin(b);         // gravity in device x/y
+  const sx = gx * Math.cos(th) + gy * Math.sin(th), sy = -gx * Math.sin(th) + gy * Math.cos(th);
+  const x = sx * (1 - sstep(0.94, 1, Math.abs(sy)));
+  if (tiltBase == null) tiltBase = sy;
+  tiltBase += (sy - tiltBase) * 0.002;                             // slowly re-centre on how the phone is held
+  tiltX += (x - tiltX) * 0.25; tiltY += (sy - tiltBase - tiltY) * 0.25;
+  par.tx = -clamp(tiltX / TILT_FULL, -1, 1) * PAR_MAX; par.ty = -clamp(tiltY / TILT_FULL, -1, 1) * PAR_MAX;
   tiltOn = true;
 }
 const resetTilt = () => { tiltBase = null; tiltX = tiltY = 0; };
 if (screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', resetTilt);
 else addEventListener('orientationchange', resetTilt);
 function listenTilt() { if (!listening) { listening = true; addEventListener('deviceorientation', onTilt, { passive: true }); } }
-function askTilt() { // iOS 13+: must run inside a user activation (called from the tap's pointerup); retried until it resolves
+function askTilt() { // iOS 13+: inside a user activation (the tap's pointerup); one request per tap until granted
   const D = window.DeviceOrientationEvent;
-  if (tiltAsked || !D || typeof D.requestPermission !== 'function') return;
-  tiltAsked = true;
-  D.requestPermission().then(() => listenTilt()).catch(() => { tiltAsked = false; listenTilt(); });
+  if (tiltAsked || !effectsOn() || !D || typeof D.requestPermission !== 'function') return;
+  tiltAsked = true;                                                 // pending: no second prompt from the same tap burst
+  D.requestPermission().then((r) => { if (r === 'granted') listenTilt(); else tiltAsked = false; }).catch(() => { tiltAsked = false; });
 }
 
-const ptrs = new Map();
-const TAP_SLOP = 10;                                               // CSS px
+const ptrs = new Map(), touches = new Set();
+const TAP_SLOP = 10;
+const primaryOnly = (e) => e.pointerType === 'touch' || e.button === 0;             // mouse / pen: primary button
+// active touches page-wide (capture phase, before the canvas sees them): any overlap cancels tap eligibility
+addEventListener('pointerdown', (e) => { if (e.pointerType !== 'touch') return; touches.add(e.pointerId); if (touches.size > 1) for (const q of ptrs.values()) q.tap = false; }, { capture: true, passive: true });
+for (const ev of ['pointerup', 'pointercancel']) addEventListener(ev, (e) => touches.delete(e.pointerId), { capture: true, passive: true });                                               // CSS px
 const toScene = (e) => { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * L.hd]; };
 function bindPointer(el) {
   el.addEventListener('pointerdown', (e) => {
-    if (!inited || !L || (e.pointerType === 'mouse' && e.button !== 0)) return;  // primary mouse button only
-    const multi = ptrs.size > 0;
+    if (!inited || !L || !primaryOnly(e)) return;
+    const multi = ptrs.size > 0 || touches.size > 1;
     for (const q of ptrs.values()) q.tap = false;                  // overlapping contacts are never taps
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, t: e.timeStamp, lx: e.clientX, ly: e.clientY, adx: 0, ady: 0, gt: e.timeStamp, drag: false, tap: !multi });
     try { el.setPointerCapture(e.pointerId); } catch (_) { /* capture is optional */ }
@@ -1002,7 +1007,7 @@ function bindPointer(el) {
   el.addEventListener('pointermove', (e) => {
     if (!inited || !L) return;
     let p = ptrs.get(e.pointerId);
-    if (p && e.pointerType === 'mouse' && e.buttons === 0) { ptrs.delete(e.pointerId); p = null; } // stale drag
+    if (p && e.pointerType !== 'touch' && !(e.buttons & 1)) { ptrs.delete(e.pointerId); p = null; } // primary released elsewhere: cancel
     if (!p) { // hover: subtle mouse parallax on desktop, normalised to the scene
       if (e.pointerType === 'mouse' && !tiltOn && !held()) {
         const r = canvas.getBoundingClientRect();
@@ -1023,7 +1028,7 @@ function bindPointer(el) {
   }, { passive: true });
   el.addEventListener('pointerup', (e) => {
     const p = ptrs.get(e.pointerId); ptrs.delete(e.pointerId);
-    if (!p || !p.tap || p.drag || !inited || !L) return;
+    if (!p || !p.tap || p.drag || !inited || !L || !primaryOnly(e)) return;
     if (e.timeStamp - p.t > 600 || Math.hypot(e.clientX - p.x, e.clientY - p.y) > TAP_SLOP) return; // release far away: no tap
     const [x, y] = toScene(e);
     tap(x, y);
@@ -1079,7 +1084,7 @@ addEventListener('resize', () => invalidate(true));                     // coale
 })();
 onMQ(rmq, () => {
   if (!inited) return;
-  if (held()) { stop(); wishes.length = 0; gusts.length = 0; if (seekT === null && time < LIT_T) time = LIT_T; invalidate(false); }
+  if (held()) { stop(); wishes.length = 0; gusts.length = 0; sparkleT0 = -1e9; if (seekT === null && time < LIT_T) time = LIT_T; invalidate(false); }
   else start();
 });
 
@@ -1095,8 +1100,10 @@ Promise.all([loadImg('assets/base-night.webp'), loadImg('assets/girl.webp')]).th
   time = seekT !== null ? seekT : rmq.matches ? LIT_T : 0;
   restAt(Math.max(0, time - (held() ? SEEK_WARM : 0)));
   inited = true;
-  bindPointer(canvas);
-  if (!(window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission === 'function')) listenTilt(); // iOS asks on the first tap
+  if (seekT === null) { // ?t= stills: no input or motion setup at all
+    bindPointer(canvas);
+    if (!(window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission === 'function')) listenTilt(); // iOS asks on the first tap
+  }
   paris.tap = (x, y) => tap(x, y);                                  // scene design coords (paris.frame)
   paris.swipe = (x0, x1, ms = 250) => { fxNow = performance.now() / 1000; addGust(x0, Math.sign(x1 - x0) || 1, clamp(Math.abs(x1 - x0) / ms * 0.75 * (W / L.hd), 0.25, 1.8)); invalidate(false); };
   paris.fx = () => ({ wishes: wishes.length, gust: gustLevel(), sparkle: userSparkle() > 0, sparkles, par: [par.x, par.y] });
