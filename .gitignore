@@ -1,0 +1,6 @@
+ref/
+floorplan/
+node_modules/
+*.log
+tools/shots/
+PLAN.md

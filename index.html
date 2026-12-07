@@ -1,0 +1,840 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Paris Night</title>
+<meta name="description" content="A colour ASCII-art night in Paris: the Eiffel Tower glowing through light fog.">
+<meta name="theme-color" content="#000000">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: absolute; display: block; }
+  /* faint warm glow until the first frame; no text */
+  body.loading::before { content: ''; position: fixed; inset: 0; background: radial-gradient(circle at 50% 58%, rgba(255, 186, 90, 0.10), transparent 32%); animation: pulse 2.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: 0.35; } }
+  @media (prefers-reduced-motion: reduce) { body.loading::before { animation: none; } }
+</style>
+</head>
+<body class="loading">
+<div id="status" role="status" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)"></div>
+<canvas id="v" role="img" aria-label="Colour ASCII art of Paris at night. The Eiffel Tower glows gold through light fog above a reflecting pool, street lamps and small walking figures. In the foreground a girl in a beret and trench coat, hair blowing, faces the tower between beds of swaying flowers."></canvas>
+<script>
+(() => {
+'use strict';
+// ---------------------------------------------------------------------------
+// Design space: every coordinate below is in the 1024x1536 asset space.
+// ---------------------------------------------------------------------------
+const W = 1024, H = 1536;
+const DPR_CAP = 3;
+const RAMP = " .,:;irsXA253hMHGS#9B&@";
+const qs = new URLSearchParams(location.search);
+const T_MAX = 600;                        // supported seek range, seconds
+const seekStr = (qs.get('t') || '').trim();
+const seekRaw = seekStr ? Number(seekStr) : NaN;                 // empty ?t= means live
+const seekT = Number.isFinite(seekRaw) ? clampT(seekRaw) : null;   // non-finite ?t= is ignored (live); only seeks are clamped
+function clampT(v) { return Math.min(T_MAX, Math.max(0, v)); }
+const rmq = matchMedia('(prefers-reduced-motion: reduce)');
+// old Safari (< 14) only has MediaQueryList.addListener
+const onMQ = (mq, fn) => { if (mq.addEventListener) mq.addEventListener('change', fn); else mq.addListener(fn); };
+const offMQ = (mq, fn) => { if (mq.removeEventListener) mq.removeEventListener('change', fn); else mq.removeListener(fn); };
+const held = () => seekT !== null || rmq.matches;   // one deterministic still, no loop
+const LIT_T = 12;                                   // reduced-motion still: fully lit
+const paris = window.paris = { ready: false, time: 0, renderer: null, grid: null, frameTimes: [], cpuTimes: [] };
+
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const sstep = (a, b, x) => { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); };
+const easeIO = (x) => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+const lerp = (a, b, k) => a + (b - a) * k;
+const hash = (n) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+const noise1 = (x) => { const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return lerp(hash(i), hash(i + 1), u); };
+function rng(seed) { return () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+
+// ---------------------------------------------------------------------------
+// Timeline (seconds). Intro ~6 s, then one continuous scene.
+// ---------------------------------------------------------------------------
+const TOWER_ON = 3.2, TOWER_DUR = 2.4, TOWER_TOP = 258, TOWER_BOT = 990;
+const ambient = (t) => 0.3 * sstep(0, 1.4, t) + 0.7 * sstep(1.1, 6.0, t);
+const fgLight = (t) => 0.15 * sstep(0.3, 1.6, t) + 0.85 * sstep(1.2, 6.2, t);
+function lampCurve(u) { // ignite with one flicker
+  if (u <= 0) return 0;
+  if (u < 0.07) return (u / 0.07) * 0.85;
+  if (u < 0.16) return 0.12;
+  return Math.min(1, 0.55 + (u - 0.16) * 1.8);
+}
+const towerProg = (t) => easeIO(clamp((t - TOWER_ON) / TOWER_DUR, 0, 1));
+const towerGain = (t) => sstep(TOWER_ON, TOWER_ON + 0.8, t) * (1 + 0.05 * Math.sin(t * 0.9)) ;
+function sparkleAmt(t) { // burst at the end of the intro, then a sweep every 12 s
+  const burst = sstep(5.5, 5.75, t) * (1 - sstep(6.1, 6.6, t));
+  const k = t - 7; const ph = ((k % 12) + 12) % 12;
+  const sweep = k > 0 ? sstep(0, 0.4, ph) * (1 - sstep(2.2, 2.8, ph)) : 0;
+  return Math.max(burst, sweep * 0.8);
+}
+
+// Shared wind: gusts travel left -> right across the scene.
+function wind(x, t) {
+  const g = noise1(t * 0.32 - x * 0.0016 + 7.3);
+  const r = noise1(t * 1.1 - x * 0.006 + 2.1);
+  return 0.22 + 0.9 * g * g + 0.18 * (r - 0.5);
+}
+
+// ---------------------------------------------------------------------------
+// Measured geometry (pixel-measured on base-night.png)
+// ---------------------------------------------------------------------------
+const TOWER_ENV = [ // y, xmin, xmax (tower envelope, generous)
+  [250, 499, 523], [330, 488, 534], [420, 487, 535], [520, 482, 541], [600, 473, 550], [640, 468, 555],
+  [660, 452, 571], [720, 446, 577], [780, 425, 598], [800, 400, 623], [840, 393, 630], [880, 368, 655],
+  [920, 345, 680], [960, 322, 702], [995, 315, 712]];
+function towerSpan(y) {
+  if (y < TOWER_ENV[0][0] || y > TOWER_ENV[TOWER_ENV.length - 1][0]) return null;
+  for (let i = 1; i < TOWER_ENV.length; i++) if (y <= TOWER_ENV[i][0]) {
+    const a = TOWER_ENV[i - 1], b = TOWER_ENV[i], k = (y - a[0]) / (b[0] - a[0]);
+    return [lerp(a[1], b[1], k), lerp(a[2], b[2], k)];
+  }
+  return null;
+}
+const archHalf = (y) => y < 858 ? 0 : 112 * Math.sqrt(Math.min(1, (y - 858) / 110));
+const poolSpan = (y) => y < 1052 || y > 1226 ? null : [lerp(365, 163, (y - 1052) / 174), lerp(663, 867, (y - 1052) / 174)];
+const LAMPS = [[296, 973], [215, 976], [142, 979], [59, 984], [736, 974], [828, 978], [892, 969], [967, 984],
+  [195, 992], [123, 993], [849, 991], [884, 992], [397, 962], [465, 968], [560, 969], [624, 973], [512, 1040]];
+
+// ---------------------------------------------------------------------------
+// Assets
+// ---------------------------------------------------------------------------
+const loadImg = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('failed to load ' + src)); i.src = src; });
+
+// Girl: keyed once (black background), night-graded with a warm rim; hair split into its own layer.
+const G_SRC = { x: 326, y: 124, w: 374, h: 1280 };      // crop in the original 1024x1536 girl image
+const G_FILE = { x: 326, y: 124 };                      // assets/girl.webp stores only that crop; its origin there
+const G_SCALE = 0.295, G_FEET = 1510, G_CX = 515;       // placement in the scene
+const G_HI = 2;                                         // girl buffers at 2x design px
+const girl = { body: null, hair: null, x: 0, y: 0, w: 0, h: 0, hairTop: 0, hairBot: 0 };
+function buildGirl(img) {
+  const s = G_SCALE * G_HI, w = Math.round(G_SRC.w * s), h = Math.round(G_SRC.h * s);
+  const c = mk(w, h), x = c.getContext('2d', { willReadFrequently: true });
+  x.imageSmoothingQuality = 'high';
+  x.drawImage(img, G_SRC.x - G_FILE.x, G_SRC.y - G_FILE.y, G_SRC.w, G_SRC.h, 0, 0, w, h);
+  const id = x.getImageData(0, 0, w, h), d = id.data;
+  const A = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) { const m = Math.max(d[i * 4], d[i * 4 + 1], d[i * 4 + 2]); A[i] = sstep(8, 30, m); }
+  // box-blurred alpha -> rim factor
+  const R = 5, tmp = new Float32Array(w * h), B = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) { let acc = 0; for (let xx = -R; xx < w + R; xx++) { acc += A[y * w + clamp(xx + R, 0, w - 1)] - A[y * w + clamp(xx - R - 1, 0, w - 1)]; if (xx >= 0 && xx < w) tmp[y * w + xx] = acc / (2 * R + 1); } }
+  for (let xx = 0; xx < w; xx++) { let acc = 0; for (let y = -R; y < h + R; y++) { acc += tmp[clamp(y + R, 0, h - 1) * w + xx] - tmp[clamp(y - R - 1, 0, h - 1) * w + xx]; if (y >= 0 && y < h) B[y * w + xx] = acc / (2 * R + 1); } }
+  const hairC = mk(w, h), hx = hairC.getContext('2d'), hid = hx.createImageData(w, h), hd = hid.data;
+  const syOf = (y) => G_SRC.y + y / s, sxOf = (xx) => G_SRC.x + xx / s;
+  const HM = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let xx = 0; xx < w; xx++) {
+    const i = y * w + xx, p = i * 4, a = A[i];
+    let r = d[p], g = d[p + 1], b = d[p + 2];
+    // hair key (hue / value window inside the hair region, never beret, scarf, coat)
+    const sy = syOf(y), sx = sxOf(xx);
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), v = mx / 255, sat = mx ? (mx - mn) / mx : 0;
+    let hue = 0; if (mx > mn) { if (mx === r) hue = 60 * (((g - b) / (mx - mn)) % 6); else if (mx === g) hue = 60 * ((b - r) / (mx - mn) + 2); else hue = 60 * ((r - g) / (mx - mn) + 4); } if (hue < 0) hue += 360;
+    let hair = 0;
+    if (sy > 238 && sy < 545 && sx > 388 && sx < 612 && a > 0.3) {
+      if (sy < 352) hair = (hue > 6 && hue < 40 && sat > 0.42 && v < 0.92) ? 1 : 0;
+      else hair = (hue > 6 && hue < 29 && sat > 0.5 && v < 0.8) ? 1 : 0;
+    }
+    // night grade: darker body, warm rim from the tower behind her
+    const rim = clamp((a - B[i]) * 3.2, 0, 1) * a;
+    const top = sy < 560 ? 1 : 0.6;
+    const beret = sy < 300 && (hue > 335 || hue < 7) && sat > 0.45;
+    const k = beret ? 1.25 : hair ? 1.0 : 0.6;
+    if (hair) { r *= 1.1; b *= 0.85; }
+    r = r * k + rim * 255 * 1.0 * top; g = g * k + rim * 165 * 1.0 * top; b = b * k * 0.9 + rim * 80 * 1.0 * top;
+    d[p] = clamp(r, 0, 255); d[p + 1] = clamp(g, 0, 255); d[p + 2] = clamp(b, 0, 255); d[p + 3] = a * 255;
+    if (hair) { hd[p] = d[p]; hd[p + 1] = d[p + 1]; hd[p + 2] = d[p + 2]; hd[p + 3] = 255 * a; HM[i] = 1; }
+  }
+  // below the shoulders, repaint the coat under the hair (row-wise lerp across each hair run)
+  // so the displaced hair reveals coat instead of a static copy of itself
+  for (let y = 0; y < h; y++) {
+    if (syOf(y) < 345) continue;
+    for (let xx = 1; xx < w - 1; xx++) {
+      if (!HM[y * w + xx]) continue;
+      let e = xx; while (e < w - 1 && HM[y * w + e]) e++;
+      const pa = (y * w + xx - 1) * 4, pb = (y * w + e) * 4;
+      for (let q = xx; q < e; q++) { const k = (q - xx + 1) / (e - xx + 1), pq = (y * w + q) * 4; for (let ch = 0; ch < 3; ch++) d[pq + ch] = lerp(d[pa + ch], d[pb + ch], k) * 0.92; }
+      xx = e;
+    }
+  }
+  x.putImageData(id, 0, 0); hx.putImageData(hid, 0, 0);
+  girl.body = c; girl.hair = hairC;
+  girl.w = G_SRC.w * G_SCALE; girl.h = G_SRC.h * G_SCALE;
+  girl.x = G_CX - (512 - G_SRC.x) * G_SCALE; girl.y = G_FEET - (1399 - G_SRC.y) * G_SCALE;
+  girl.hairTop = (238 - G_SRC.y) * G_SCALE; girl.hairBot = (545 - G_SRC.y) * G_SCALE; // design px from girl top
+}
+
+// ---------------------------------------------------------------------------
+// Flowers: procedural, spring-driven stems.
+// ---------------------------------------------------------------------------
+const SPECIES = { // size = sprite height in design px, [back of bed, front of bed]; front row adds 25 %
+  rose:     { flex: 0.12, f: 1.25, size: [14, 24], cols: [['#2e0309', '#8e0c22', '#ff5c70'], ['#4e1c28', '#c07788', '#ffd2dc']] },
+  peony:    { flex: 0.10, f: 1.0,  size: [16, 28], cols: [['#4a1828', '#c56d86', '#ffd9e2'], ['#5a3a44', '#d29aa8', '#fff0f3']] },
+  lavender: { flex: 0.17, f: 0.95, size: [26, 38], cols: [['#24183f', '#6a4c9c', '#c4acff'], ['#2e2350', '#8a70c4', '#e2d4ff']] },
+  tulip:    { flex: 0.15, f: 1.1,  size: [16, 24], cols: [['#4a4538', '#c9c3b4', '#ffffff'], ['#54473a', '#c8b89c', '#fff8ea']] },
+};
+const SP_KEYS = ['rose', 'peony', 'lavender', 'tulip'];
+
+// Head sprites, cached once per species/variant: distinct silhouettes, shared warm upper-edge light.
+const circ = (x, cx, cy, r) => { x.beginPath(); x.arc(cx, cy, r, 0, Math.PI * 2); x.fill(); };
+function makeSprite(sp, cols) {
+  const tall = sp === 'tulip' || sp === 'lavender';
+  const w = sp === 'lavender' ? 28 : 64, h = tall ? 76 : 64;
+  const c = mk(w, h), x = c.getContext('2d');
+  const vgrad = (y0, y1, a, b) => { const g = x.createLinearGradient(0, y0, 0, y1); g.addColorStop(0, a); g.addColorStop(1, b); return g; };
+  let ay = h - 6;
+  if (sp === 'rose') { // layered cup
+    ay = 54;
+    x.fillStyle = cols[0]; circ(x, 32, 36, 26);
+    for (let i = 0; i < 6; i++) { const a = i / 6 * Math.PI * 2 + 0.3; x.fillStyle = vgrad(10, 62, cols[1], cols[0]); circ(x, 32 + Math.cos(a) * 13, 37 + Math.sin(a) * 11, 13); }
+    for (let i = 0; i < 4; i++) {
+      const r = 19 - i * 4.4, cy = 34 - i * 2.4;
+      const g = x.createRadialGradient(32, cy - r * 0.7, 1, 32, cy, r); g.addColorStop(0, cols[2]); g.addColorStop(0.55, cols[1]); g.addColorStop(1, cols[0]);
+      x.fillStyle = g; circ(x, 32, cy, r);
+      x.strokeStyle = cols[0]; x.lineWidth = 2.2; x.beginPath(); x.arc(32, cy, r - 1, 0.12 * Math.PI, 0.88 * Math.PI); x.stroke();
+    }
+    x.strokeStyle = cols[0]; x.lineWidth = 1.8; x.beginPath(); x.arc(32, 25, 3.5, 0, 1.6 * Math.PI); x.stroke();
+  } else if (sp === 'peony') { // scalloped layers, shaded centre
+    ay = 54;
+    const layer = (r, n, cy, fill) => { x.fillStyle = fill; circ(x, 32, cy, r * 0.8); for (let k = 0; k < n; k++) { const a = k / n * Math.PI * 2; circ(x, 32 + Math.cos(a) * r * 0.78, cy + Math.sin(a) * r * 0.7, r * 0.3); } };
+    layer(28, 14, 36, cols[0]);
+    layer(24, 13, 35, vgrad(8, 60, cols[1], cols[0]));
+    layer(18, 11, 33, vgrad(14, 52, cols[2], cols[1]));
+    layer(12, 9, 31, vgrad(20, 44, cols[2], cols[1]));
+    const g = x.createRadialGradient(32, 32, 0, 32, 32, 9); g.addColorStop(0, 'rgba(120,40,40,0.75)'); g.addColorStop(1, 'rgba(120,40,40,0)');
+    x.fillStyle = g; circ(x, 32, 32, 9);
+  } else if (sp === 'tulip') { // closed cup, dark seam
+    ay = 72;
+    x.fillStyle = cols[0];
+    x.beginPath(); x.moveTo(17, 22); x.lineTo(26, 8); x.lineTo(38, 8); x.lineTo(47, 22); x.lineTo(40, 30); x.lineTo(24, 30); x.fill(); // back petal
+    x.beginPath(); x.moveTo(13, 26); x.bezierCurveTo(11, 52, 21, 72, 32, 72); x.bezierCurveTo(43, 72, 53, 52, 51, 26);
+    x.lineTo(45, 10); x.quadraticCurveTo(41, 20, 38, 22); x.lineTo(32, 5); x.lineTo(26, 22); x.quadraticCurveTo(23, 20, 19, 10); x.closePath();
+    x.fillStyle = vgrad(6, 72, cols[2], cols[0]); x.fill();
+    x.lineCap = 'round';
+    x.strokeStyle = cols[0]; x.lineWidth = 3; x.beginPath(); x.moveTo(32, 12); x.quadraticCurveTo(33.5, 40, 32, 68); x.stroke();
+    x.strokeStyle = 'rgba(255,255,255,0.35)'; x.lineWidth = 1.4;
+    x.beginPath(); x.moveTo(21, 24); x.quadraticCurveTo(21, 50, 27, 66); x.moveTo(43, 24); x.quadraticCurveTo(43, 50, 37, 66); x.stroke();
+  } else { // lavender: 4 short staggered floret clusters
+    ay = 74;
+    x.strokeStyle = '#2a4a26'; x.lineWidth = 2; x.beginPath(); x.moveTo(14, 76); x.lineTo(14, 8); x.stroke();
+    [[13, 0], [27, 1], [42, 0], [56, 1]].forEach(([cy, side], j) => {
+      const cx = 14 + (side ? 3 : -3), r = 3.8 - j * 0.25;
+      for (let k = 0; k < 6; k++) { const a = k / 6 * Math.PI * 2; x.fillStyle = k < 3 ? cols[1] : cols[0]; circ(x, cx + Math.cos(a) * 3.6, cy + Math.sin(a) * 3.2, r); }
+      x.fillStyle = cols[2]; circ(x, cx - 1, cy - 2.5, r * 0.55);
+    });
+  }
+  x.globalCompositeOperation = 'source-atop'; // shared light: warm upper edge, shade below
+  x.fillStyle = vgrad(0, h * 0.42, 'rgba(255,224,176,0.55)', 'rgba(255,224,176,0)'); x.fillRect(0, 0, w, h);
+  x.fillStyle = vgrad(h * 0.45, h, 'rgba(0,0,0,0)', 'rgba(0,0,0,0.6)'); x.fillRect(0, 0, w, h);
+  const m = mk(w, h), mx = m.getContext('2d'); mx.drawImage(c, 0, 0); mx.globalCompositeOperation = 'source-in'; mx.fillStyle = '#fff'; mx.fillRect(0, 0, w, h);
+  return { c, m, w, h, ax: w / 2, ay };
+}
+const SPRITES = {};
+function buildSprites() { for (const sp of SP_KEYS) SPRITES[sp] = SPECIES[sp].cols.map((cols) => makeSprite(sp, cols)); }
+
+const stems = [];  // {x, y, h, sp, v, flex, k, c, th, w, size, leaves:[...], front}
+function buildFlowers() {
+  const R = rng(20261207);
+  const add = (x, y, h, sp, front, depth) => {
+    const S = SPECIES[sp], f = S.f * (0.8 + R() * 0.45) * (h > 60 ? 0.85 : 1);
+    const k = (2 * Math.PI * f) ** 2, zeta = 0.22 + R() * 0.1;
+    const leaves = [];
+    for (let i = 0; i < 3; i++) leaves.push({ at: 0.2 + i * 0.22 + R() * 0.12, side: i & 1 ? -1 : 1, len: 9 + R() * 8 + depth * 5, ph: R() * 6.28 });
+    const size = lerp(S.size[0], S.size[1], depth) * (front ? 1.25 : 1) * (0.88 + R() * 0.24);
+    stems.push({ x, y, h, sp, v: R() < 0.55 ? 0 : 1, flex: S.flex * (0.75 + R() * 0.5) * (0.7 + h / 140), k, c: 2 * zeta * Math.sqrt(k),
+      th: 0, w: 0, ph: R() * 100, size, leaves, front });
+  };
+  const speciesAt = (x, seed) => { const n = noise1(x * 0.011 + seed) * 0.7 + noise1(x * 0.037 + seed * 3) * 0.3; return SP_KEYS[Math.min(3, Math.floor(n * 4.4))]; };
+  for (const [x0, x1, seed] of [[-10, 372, 11.3], [652, 1034, 47.9]]) {
+    for (let i = 0; i < 136; i++) {
+      const x = lerp(x0, x1, R()), y = 1395 + R() * 100;
+      const edge = Math.min(x - x0, x1 - x) / (x1 - x0);       // mound: taller toward bed middle
+      const depth = (y - 1395) / 100;
+      let h = lerp(84, 38, depth) * (0.75 + 0.5 * sstep(0, 0.35, edge)) * (0.85 + R() * 0.3);
+      const sp = R() < 0.85 ? speciesAt(x + y * 0.3, seed) : SP_KEYS[(R() * 4) | 0];
+      add(x, y, h, sp, false, depth);
+    }
+  }
+  for (let i = 0; i < 52; i++) { // front row, wide gap for the girl
+    let x = R() * 1040 - 8; if (Math.abs(x - G_CX) < 100) x += x < G_CX ? -100 : 100;
+    const sp = SP_KEYS[[0, 1, 3, 2, 0, 3][(R() * 6) | 0]];
+    add(x, 1540 + R() * 12, 26 + R() * 28, sp, true, 1);
+  }
+  stems.sort((a, b) => a.y - b.y);
+}
+const SIM_DT = 1 / 120, SEEK_WARM = 10, LIVE_CATCHUP = 1;
+let simT = 0;
+// Springs restart from rest a bounded window before t: seeks of any length cost <= SEEK_WARM s of steps
+// and give the same state every time; live catch-up after a stall is bounded separately.
+function restAt(t0) { simT = t0; for (const s of stems) { s.th = s.flex * wind(s.x, t0); s.w = 0; } }
+function syncFlowers(t) {
+  const win = held() ? SEEK_WARM : LIVE_CATCHUP;
+  if (t < simT - 1e-9 || t - simT > win) restAt(Math.max(0, t - win));
+  while (simT + SIM_DT <= t + 1e-9) {
+    simT += SIM_DT;
+    for (const s of stems) {
+      const target = s.flex * (wind(s.x, simT) + 0.12 * Math.sin(simT * 2.3 + s.ph));
+      s.w += (-s.k * (s.th - target) - s.c * s.w) * SIM_DT;
+      s.th += s.w * SIM_DT;
+    }
+  }
+}
+
+// Leaf as a 4-point lozenge (Path2D.ellipse with rotation costs ~8 ms/frame at this count).
+const leaf = (p, x, y, len, wid, ca, sa) => {
+  p.moveTo(x, y); p.lineTo(x + ca * len * 0.45 - sa * wid, y + sa * len * 0.45 + ca * wid);
+  p.lineTo(x + ca * len, y + sa * len); p.lineTo(x + ca * len * 0.45 + sa * wid, y + sa * len * 0.45 - ca * wid); // fill closes it; explicit closePath is O(n) per call in Path2D
+};
+function drawFlowers(ctx, mctx, s, front) {
+  const tips = [];
+  ctx.lineCap = 'round';
+  const stemP = new Path2D(), leafP = new Path2D(), leafHi = new Path2D();
+  for (const st of stems) {
+    if (st.front !== front) continue;
+    const th = st.th, h = st.h;
+    const tx = st.x + Math.sin(th) * h, ty = st.y - Math.cos(th) * h;
+    const cx = st.x + Math.sin(th * 0.35) * h * 0.55, cy = st.y - Math.cos(th * 0.35) * h * 0.55;
+    stemP.moveTo(st.x, st.y); stemP.quadraticCurveTo(cx, cy, tx, ty);
+    for (const L of st.leaves) {
+      const u = L.at, iu = 1 - u;
+      const lx = iu * iu * st.x + 2 * iu * u * cx + u * u * tx, ly = iu * iu * st.y + 2 * iu * u * cy + u * u * ty;
+      const ang = th * u * 0.8 + L.side * (0.9 + 0.15 * Math.sin(simT * 3 + L.ph)) - Math.PI / 2;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      leaf(leafP, lx, ly, L.len, L.len * 0.2, ca, sa);
+      leaf(leafHi, lx + ca * L.len * 0.2, ly + sa * L.len * 0.2 - 0.6, L.len * 0.55, L.len * 0.05, ca, sa);
+    }
+    tips.push([st, tx, ty, th]);
+  }
+  ctx.strokeStyle = '#183019'; ctx.lineWidth = 2; ctx.stroke(stemP);
+  ctx.fillStyle = '#0d1d0f'; ctx.fill(leafP);
+  ctx.fillStyle = '#26462a'; ctx.fill(leafHi);
+  // heads: cached sprites, rotated with the stem tip; silhouettes also go to the petal mask
+  for (const [st, tx, ty, th] of tips) {
+    const spr = SPRITES[st.sp][st.v], k = st.size / spr.h, rot = th * (st.sp === 'lavender' ? 0.9 : 0.55);
+    const ca = Math.cos(rot) * s, sa = Math.sin(rot) * s;
+    ctx.setTransform(ca, sa, -sa, ca, tx * s, ty * s); ctx.drawImage(spr.c, -spr.ax * k, -spr.ay * k, spr.w * k, spr.h * k);
+    mctx.setTransform(ca, sa, -sa, ca, tx * s, ty * s); mctx.drawImage(spr.m, -spr.ax * k, -spr.ay * k, spr.w * k, spr.h * k);
+  }
+  ctx.setTransform(s, 0, 0, s, 0, 0); mctx.setTransform(s, 0, 0, s, 0, 0);
+}
+
+// Static foliage mass under the flowers (grid res, rebuilt on resize).
+const BEDS = [[-10, 372, 1352], [652, 1034, 1352]];
+function buildBeds(cols, rows, s) {
+  const c = mk(cols, rows), x = c.getContext('2d'), R = rng(77);
+  x.setTransform(s, 0, 0, s, 0, 0);
+  const greens = ['#040905', '#060e07', '#09130a', '#0c190e', '#102012', '#152816'];
+  const mound = (x0, x1, top, bot, seed) => {
+    const p = new Path2D(); p.moveTo(x0, bot);
+    for (let xx = x0; xx <= x1 + 1; xx += 6) {
+      const e = Math.min(xx - x0, x1 - xx) / (x1 - x0);
+      p.lineTo(xx, top + 34 * (1 - sstep(0, 0.3, e)) + (noise1(xx * 0.05 + seed) - 0.5) * 14);
+    }
+    p.lineTo(x1, bot); p.closePath();
+    x.fillStyle = '#050d06'; x.fill(p);
+    x.save(); x.clip(p);
+    for (let i = 0; i < (x1 - x0) * (bot - top) / 26; i++) { // leaves, lighter toward the lit top
+      const lx = lerp(x0, x1, R()), ly = lerp(top - 6, bot, Math.pow(R(), 1.3)), up = 1 - (ly - top) / (bot - top);
+      const gi = clamp(Math.floor(up * 4 + R() * 2.2), 0, 5);
+      x.fillStyle = greens[gi]; x.beginPath(); x.ellipse(lx, ly, 3 + R() * 4, 1.4 + R() * 1.6, R() * Math.PI, 0, Math.PI * 2); x.fill();
+    }
+    x.restore();
+  };
+  for (const [x0, x1, top] of BEDS) mound(x0, x1, top, 1536, x0 * 0.1);
+  mound(-10, G_CX - 80, 1508, 1536, 3); mound(G_CX + 80, 1034, 1508, 1536, 9);
+  return c;
+}
+
+// ---------------------------------------------------------------------------
+// Walkers: small dark silhouettes on fixed paths (one-way loops, fade at ends)
+// ---------------------------------------------------------------------------
+const WALKERS = [
+  { a: [178, 1240], b: [372, 1050], v: 13, ph: 0.1 }, { a: [655, 1050], b: [860, 1240], v: 15, ph: 0.55 },
+  { a: [404, 1043], b: [628, 1043], v: 8, ph: 0.3 }, { a: [608, 987], b: [420, 987], v: 6, ph: 0.15 },
+  { a: [430, 989], b: [600, 989], v: 5, ph: 0.7 }, { a: [474, 1034], b: [496, 980], v: 3.2, ph: 0.4 },
+  { a: [548, 978], b: [566, 1034], v: 3.6, ph: 0.85 },
+];
+const personH = (y) => lerp(10, 23, clamp((y - 960) / 280, 0, 1));
+function drawWalkers(ctx, t, light) {
+  for (const w of WALKERS) {
+    const len = Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]);
+    const u = ((t * w.v / len + w.ph) % 1 + 1) % 1;
+    const x = lerp(w.a[0], w.b[0], u), y = lerp(w.a[1], w.b[1], u), h = personH(y);
+    const fade = sstep(0, 0.08, u) * (1 - sstep(0.92, 1, u)) * light;
+    if (fade <= 0.01) continue;
+    const step = Math.sin((u * len) / (h * 0.32));
+    let lit = 0; for (const [lx, ly] of LAMPS) lit = Math.max(lit, Math.exp(-((lx - x) ** 2 + (ly - y) ** 2) / 1800));
+    ctx.globalAlpha = fade;
+    ctx.fillStyle = '#07070b';
+    ctx.beginPath(); ctx.arc(x, y - h * 0.9, h * 0.11, 0, Math.PI * 2); ctx.fill();
+    ctx.fillRect(x - h * 0.13, y - h * 0.8, h * 0.26, h * 0.42);
+    ctx.lineWidth = h * 0.1; ctx.strokeStyle = '#07070b';
+    ctx.beginPath(); ctx.moveTo(x, y - h * 0.4); ctx.lineTo(x + step * h * 0.12, y); ctx.moveTo(x, y - h * 0.4); ctx.lineTo(x - step * h * 0.12, y); ctx.stroke();
+    if (lit > 0.05) { ctx.globalAlpha = fade * lit; ctx.fillStyle = '#ffb35c'; ctx.fillRect(x - h * 0.13, y - h * 1.0, h * 0.09, h * 0.6); }
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Grid-resolution layers (rebuilt on resize; one getImageData per rebuild)
+// ---------------------------------------------------------------------------
+const NSTRIP = 28;
+let L = null; // { cols, rows, s, off, tower, pool, win, lamp, towerPix, stars, ign[], wdel[] }
+let baseImg = null;
+function buildLayers(cols, rows) {
+  const s = cols / W;
+  const src = mk(cols, rows), sx = src.getContext('2d', { willReadFrequently: true });
+  sx.imageSmoothingQuality = 'high'; sx.drawImage(baseImg, 0, 0, cols, rows);
+  const d = sx.getImageData(0, 0, cols, rows).data;
+  const names = ['off', 'tower', 'pool', 'win', 'lamp'];
+  const out = {}, img = {};
+  for (const n of names) { out[n] = mk(cols, rows); img[n] = out[n].getContext('2d').createImageData(cols, rows); }
+  const towerPix = [];
+  for (let y = 0; y < rows; y++) {
+    const fy = (y + 0.5) / s, span = towerSpan(fy), pspan = poolSpan(fy), ah = archHalf(fy);
+    for (let x = 0; x < cols; x++) {
+      const p = (y * cols + x) * 4, fx = (x + 0.5) / s;
+      let r = d[p] / 255, g = d[p + 1] / 255, b = d[p + 2] / 255;
+      // saturation lift
+      const l0 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      r = clamp(l0 + (r - l0) * 1.25, 0, 1); g = clamp(l0 + (g - l0) * 1.25, 0, 1); b = clamp(l0 + (b - l0) * 1.25, 0, 1);
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b, warm = r - b;
+      let layer = null, e = 0, dark = [0.03, 0.03, 0.05];
+      const inTower = span && fx >= span[0] && fx <= span[1] && !(fy > 858 && Math.abs(fx - 511) < ah - 4);
+      if (inTower) { layer = 'tower'; e = sstep(0.1, 0.42, lum) * sstep(0.03, 0.2, warm); dark = [0.035, 0.03, 0.045]; }
+      else if (pspan && fx > pspan[0] && fx < pspan[1]) { layer = 'pool'; e = sstep(0.1, 0.4, lum) * sstep(0.03, 0.18, warm); dark = [0.02, 0.025, 0.05]; }
+      else if (fy > 850 && fy < 1300) { layer = fy < 952 ? 'win' : 'lamp'; e = sstep(0.18, 0.55, lum) * sstep(0.03, 0.22, warm); }
+      const o = img.off.data;
+      o[p] = 255 * (r * (1 - e) + dark[0] * e); o[p + 1] = 255 * (g * (1 - e) + dark[1] * e); o[p + 2] = 255 * (b * (1 - e) + dark[2] * e); o[p + 3] = 255;
+      if (layer && e > 0) {
+        const q = img[layer].data; q[p] = 255 * r * e; q[p + 1] = 255 * g * e; q[p + 2] = 255 * b * e; q[p + 3] = 255;
+        if (layer === 'tower' && e > 0.6) towerPix.push(x, y);
+      }
+    }
+  }
+  for (const n of names) out[n].getContext('2d').putImageData(img[n], 0, 0);
+  // procedural stars (sky only)
+  const R = rng(99), stars = [];
+  for (let i = 0; i < 90; i++) { const x = R() * cols, y = R() * rows * 0.5; const fy = y / s, sp = towerSpan(fy); if (sp && x / s > sp[0] - 20 && x / s < sp[1] + 20) continue; stars.push([x | 0, y | 0, 0.25 + R() * 0.6, R() * 6.28, 0.5 + R() * 2]); }
+  const ign = [], wdel = [];
+  for (let i = 0; i < NSTRIP; i++) { ign.push(1.0 + (i / NSTRIP) * 1.3 + hash(i * 7.1) * 0.08); wdel.push(noise1(i * 0.3 + 4) * 0.9); } // window delays smooth across strips: no visible blocks
+  L = { cols, rows, s, ...out, towerPix, stars, ign, wdel, beds: buildBeds(cols, rows, s) };
+}
+
+// ---------------------------------------------------------------------------
+// Frame composition (grid res: 1 px = 1 character cell)
+// ---------------------------------------------------------------------------
+let scene, sctx, fg, fctx, em, ectx, pm, pmctx, pyr = [];
+function allocBuffers(cols, rows) {
+  scene = mk(cols, rows); sctx = scene.getContext('2d', { alpha: false, willReadFrequently: !gl }); // fallback reads it back
+  fg = mk(cols, rows); fctx = fg.getContext('2d'); bedShade = null;
+  pm = mk(cols, rows); pmctx = pm.getContext('2d');
+  em = mk(cols >> 1, rows >> 1); ectx = em.getContext('2d');
+  pyr = [];
+  let w = cols >> 1, h = rows >> 1;
+  for (let i = 0; i < 3; i++) { w = Math.max(2, w >> 1); h = Math.max(2, h >> 1); const c = mk(w, h); pyr.push({ c, x: c.getContext('2d') }); }
+}
+
+function drawEmitters(ctx, t, k, ripple) { // k = layer->target scale (1 scene, 0.5 bloom)
+  const { cols, rows } = L, sw = cols / NSTRIP;
+  ctx.globalCompositeOperation = 'lighter';
+  // city windows + dome
+  for (let i = 0; i < NSTRIP; i++) {
+    const a = sstep(2.0 + L.wdel[i], 3.3 + L.wdel[i], t); if (a <= 0) continue;
+    ctx.globalAlpha = a; ctx.drawImage(L.win, i * sw, 0, sw, rows, i * sw * k, 0, sw * k, rows * k);
+  }
+  // lamps, ignite left -> right with one flicker each
+  let lampAvg = 0;
+  for (let i = 0; i < NSTRIP; i++) {
+    const a = lampCurve(t - L.ign[i]); lampAvg += a / NSTRIP; if (a <= 0) continue;
+    ctx.globalAlpha = a; ctx.drawImage(L.lamp, i * sw, 0, sw, rows, i * sw * k, 0, sw * k, rows * k);
+  }
+  // tower: bottom -> top reveal with a soft edge
+  const prog = towerProg(t), gain = towerGain(t);
+  if (prog > 0 && gain > 0) {
+    const y0 = TOWER_TOP * L.s, y1 = TOWER_BOT * L.s, F = 26 * L.s;
+    const yr = y1 - prog * (y1 - y0 + F);
+    if (yr <= y0 - F) { ctx.globalAlpha = Math.min(1, gain); ctx.drawImage(L.tower, 0, 0, cols, rows, 0, 0, cols * k, rows * k); }
+    else {
+      const full = Math.max(0, Math.floor(yr + F));
+      ctx.globalAlpha = Math.min(1, gain);
+      if (full < rows) ctx.drawImage(L.tower, 0, full, cols, rows - full, 0, full * k, cols * k, (rows - full) * k);
+      for (let y = Math.max(0, Math.floor(yr)); y < full; y++) {
+        ctx.globalAlpha = Math.min(1, gain) * sstep(yr, yr + F, y); if (ctx.globalAlpha <= 0) continue;
+        ctx.drawImage(L.tower, 0, y, cols, 1, 0, y * k, cols * k, k);
+      }
+    }
+  }
+  // pool reflection lags the tower ~300 ms; rows ripple
+  const tp = towerProg(t - 0.3) * Math.min(1, towerGain(t - 0.3));
+  const pa = Math.min(1, 0.25 * lampAvg + 0.85 * tp);
+  if (pa > 0) {
+    ctx.globalAlpha = ripple ? pa : pa * 0.55; // softer pool glare keeps the girl readable
+    if (ripple) {
+      const pr0 = Math.floor(1050 * L.s), pr1 = Math.ceil(1228 * L.s);
+      if (pr0 > 0) ctx.drawImage(L.pool, 0, 0, cols, pr0, 0, 0, cols * k, pr0 * k);
+      for (let y = pr0; y < pr1; y++) {
+        const fy = y / L.s, dx = (Math.sin(fy * 0.21 + t * 1.7) * 0.6 + Math.sin(fy * 0.083 - t * 1.1) * 0.5) * L.s * 3.2;
+        ctx.drawImage(L.pool, 0, y, cols, 1, dx * k, y * k, cols * k, k);
+      }
+      if (pr1 < rows) ctx.drawImage(L.pool, 0, pr1, cols, rows - pr1, 0, pr1 * k, cols * k, (rows - pr1) * k);
+    } else ctx.drawImage(L.pool, 0, 0, cols, rows, 0, 0, cols * k, rows * k);
+  }
+  // tower twinkle (2-3 % of bright cells, ~80 ms) + sparkle burst / sweep
+  const n = L.towerPix.length >> 1;
+  if (n && prog > 0.98) {
+    const slot = Math.floor(t / 0.08), sp = sparkleAmt(t);
+    const cnt = Math.floor(n * 0.025), cnt2 = Math.floor(n * 0.07 * sp);
+    ctx.fillStyle = '#fff3c2'; ctx.globalAlpha = 0.45 * gain;
+    for (let j = 0; j < cnt; j++) { const q = Math.floor(hash(slot * 131.7 + j * 1.31) * n); ctx.fillRect(L.towerPix[q * 2] * k, L.towerPix[q * 2 + 1] * k, k, k); }
+    if (cnt2) {
+      ctx.fillStyle = '#ffffff'; ctx.globalAlpha = 0.95;
+      const slot2 = Math.floor(t / 0.05);
+      for (let j = 0; j < cnt2; j++) { const q = Math.floor(hash(slot2 * 17.3 + j * 2.71 + 5) * n); ctx.fillRect(L.towerPix[q * 2] * k, L.towerPix[q * 2 + 1] * k, k * 1.2, k * 1.2); }
+    }
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+
+function drawGirl(ctx, t) {
+  const { x: gx, y: gy, w: gw, h: gh } = girl;
+  ctx.drawImage(girl.body, gx, gy, gw, gh);
+  // hair: rows displaced by wind, tips move most
+  const hb = girl.hair, sc = hb.height / gh, top = girl.hairTop, bot = girl.hairBot, band = 1 / L.s; // one cell per band
+  const wv = wind(G_CX, t - 0.1);
+  for (let yy = top; yy < bot; yy += band) {
+    const f = (yy - top) / (bot - top), lag = f * 0.35;
+    const off = (wind(G_CX, t - lag) * 14 + Math.sin(t * 2.6 - f * 4.2) * 4.5 * f + Math.sin(t * 5.3 - f * 7) * 1.5 * f) * Math.pow(f, 1.3);
+    ctx.drawImage(hb, 0, yy * sc, hb.width, band * sc, gx + off, gy + yy, gw, band);
+  }
+  // loose strands
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 7; i++) {
+    const f0 = 0.08 + i * 0.1, side = i % 3 === 0 ? -1 : 1;
+    const y0 = gy + lerp(top, bot, f0), x0 = gx + gw * 0.5 + side * gw * lerp(0.17, 0.22, f0);
+    const L2 = 22 + hash(i * 9.1) * 26, sway = wv * (0.7 + 0.3 * Math.sin(t * 3.3 + i * 1.7));
+    const x2 = x0 + L2 * (0.55 + 0.5 * sway), y2 = y0 + L2 * (0.75 - 0.35 * sway) + Math.sin(t * 4.1 + i) * 1.4;
+    ctx.strokeStyle = i & 1 ? 'rgba(236,150,74,0.9)' : 'rgba(170,88,44,0.9)'; ctx.lineWidth = 2.2; // backlit strands catch the tower light
+    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.quadraticCurveTo(x0 + L2 * 0.5 * sway, y0 + L2 * 0.25, x2, y2); ctx.stroke();
+  }
+}
+
+// Night falloff: flowers nearer the camera sit further from the tower light.
+let bedShade = null;
+function shadeBeds(y0, amt) {
+  if (!bedShade) { bedShade = fctx.createLinearGradient(0, 1330, 0, 1536); bedShade.addColorStop(0, 'rgba(0,0,0,0)'); bedShade.addColorStop(1, 'rgba(0,0,0,1)'); }
+  fctx.globalCompositeOperation = 'source-atop'; fctx.globalAlpha = amt; fctx.fillStyle = bedShade;
+  fctx.fillRect(0, y0, W, H - y0);
+  fctx.globalCompositeOperation = 'source-over'; fctx.globalAlpha = 1;
+}
+function composeFrame(t) {
+  const { cols, rows, s } = L;
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  sctx.globalCompositeOperation = 'source-over'; sctx.globalAlpha = 1;
+  sctx.fillStyle = '#000'; sctx.fillRect(0, 0, cols, rows);
+  sctx.globalAlpha = ambient(t); sctx.drawImage(L.off, 0, 0);
+  const sa = sstep(0.2, 1.4, t);
+  if (sa > 0) for (const [x, y, b, ph, sp] of L.stars) { sctx.globalAlpha = sa * b * (0.6 + 0.4 * Math.sin(t * sp + ph)); sctx.fillStyle = '#dfe6ff'; sctx.fillRect(x, y, 1, 1); }
+  sctx.globalAlpha = 1;
+  drawEmitters(sctx, t, 1, true);
+  // mid-ground walkers
+  sctx.setTransform(s, 0, 0, s, 0, 0); drawWalkers(sctx, t, ambient(t)); sctx.setTransform(1, 0, 0, 1, 0, 0);
+  // foreground (flower beds, girl, front row) in its own layer so the intro can dim it
+  fctx.setTransform(1, 0, 0, 1, 0, 0); fctx.clearRect(0, 0, cols, rows);
+  fctx.setTransform(s, 0, 0, s, 0, 0);
+  pmctx.setTransform(1, 0, 0, 1, 0, 0); pmctx.globalCompositeOperation = 'source-over'; pmctx.fillStyle = '#000'; pmctx.fillRect(0, 0, cols, rows);
+  pmctx.setTransform(s, 0, 0, s, 0, 0);
+  fctx.drawImage(L.beds, 0, 0, cols / s, rows / s);
+  drawFlowers(fctx, pmctx, s, false); shadeBeds(1330, 0.5);
+  drawGirl(fctx, t);
+  pmctx.globalCompositeOperation = 'destination-out'; pmctx.drawImage(girl.body, girl.x, girl.y, girl.w, girl.h); pmctx.globalCompositeOperation = 'source-over';
+  drawFlowers(fctx, pmctx, s, true); shadeBeds(1490, 0.35);
+  fctx.setTransform(1, 0, 0, 1, 0, 0);
+  const fl = fgLight(t);
+  if (fl < 1) { fctx.globalCompositeOperation = 'source-atop'; fctx.globalAlpha = 1 - fl; fctx.fillStyle = '#000'; fctx.fillRect(0, 0, cols, rows); fctx.globalCompositeOperation = 'source-over'; fctx.globalAlpha = 1; }
+  sctx.drawImage(fg, 0, 0);
+  // bloom source: emitters only, at half res, foreground partly occluding
+  ectx.globalCompositeOperation = 'source-over'; ectx.globalAlpha = 1; ectx.fillStyle = '#000'; ectx.fillRect(0, 0, em.width, em.height);
+  drawEmitters(ectx, t, 0.5, false);
+  { // soften the glare locally behind her head and shoulders so her rim light reads
+    const rr = girl.w * 1.15;
+    ectx.setTransform(s * 0.5, 0, 0, s * 0.75, G_CX * s * 0.5, (girl.y + girl.h * 0.2) * s * 0.5);
+    const g = ectx.createRadialGradient(0, 0, 0, 0, 0, rr); g.addColorStop(0, 'rgba(0,0,0,0.8)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    ectx.globalCompositeOperation = 'destination-out'; ectx.fillStyle = g; ectx.fillRect(-rr, -rr, rr * 2, rr * 2);
+    ectx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+  ectx.globalCompositeOperation = 'destination-out'; ectx.globalAlpha = 0.65; ectx.drawImage(fg, 0, 0, em.width, em.height);
+  ectx.globalCompositeOperation = 'source-over'; ectx.globalAlpha = 1;
+  // blur pyramid by repeated half-scaling (works without ctx.filter)
+  let prev = em;
+  for (const p of pyr) { p.x.clearRect(0, 0, p.c.width, p.c.height); p.x.imageSmoothingQuality = 'high'; p.x.drawImage(prev, 0, 0, p.c.width, p.c.height); prev = p.c; }
+}
+
+// ---------------------------------------------------------------------------
+// Glyph atlas sorted by measured ink coverage + luminance LUT
+// ---------------------------------------------------------------------------
+const RAMP_ROUND = " .oO0@*";   // petals: round glyphs
+const COV_SCALE = 0.6;          // LUT stores coverage / COV_SCALE
+function buildAtlas(tile) {
+  const ramps = [RAMP, RAMP_ROUND], n = Math.max(RAMP.length, RAMP_ROUND.length);
+  const c = mk(n * tile, tile * 2), x = c.getContext('2d', { willReadFrequently: true });
+  x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.font = `700 ${Math.max(4, Math.round(tile * 1.02))}px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace`;
+  const put = (ch, i, row) => { x.save(); x.translate(i * tile + tile / 2, row * tile + tile * 0.54); x.scale(1.35, 1); x.fillText(ch, 0, 0); x.restore(); };
+  const lut = new Uint8Array(256 * 2 * 4), out = { canvas: c, n, lut, chars: null, covMax: 0 };
+  ramps.forEach((ramp, row) => { // measure ink on a scratch pass, then redraw sorted
+    x.fillStyle = '#000'; x.fillRect(0, row * tile, c.width, tile); x.fillStyle = '#fff';
+    const glyphs = [...ramp].map((ch, i) => { put(ch, i, row); return { ch, cov: 0 }; });
+    const d = x.getImageData(0, row * tile, c.width, tile).data;
+    glyphs.forEach((g, i) => { let sum = 0; for (let yy = 0; yy < tile; yy++) for (let xx = 0; xx < tile; xx++) sum += d[(yy * c.width + i * tile + xx) * 4]; g.cov = sum / (255 * tile * tile); });
+    glyphs.sort((p, q) => p.cov - q.cov);
+    x.fillStyle = '#000'; x.fillRect(0, row * tile, c.width, tile); x.fillStyle = '#fff';
+    glyphs.forEach((g, i) => put(g.ch, i, row));
+    const covs = glyphs.map((g) => g.cov), covMax = covs[covs.length - 1];
+    for (let l = 0; l < 256; l++) {
+      const target = Math.pow(l / 255, 0.85) * covMax; let best = 0;
+      for (let i = 1; i < covs.length; i++) if (Math.abs(covs[i] - target) < Math.abs(covs[best] - target)) best = i;
+      const o = (row * 256 + l) * 4; lut[o] = best * 8; lut[o + 1] = Math.round(Math.min(1, covs[best] / COV_SCALE) * 255); lut[o + 3] = 255;
+    }
+    if (row === 0) { out.chars = glyphs.map((g) => g.ch); out.covMax = covMax; }
+  });
+  return out;
+}
+
+// Small seeded noise texture: R/G smooth tileable value noise for the fog, B per-texel jitter.
+function buildNoise() {
+  const N = 64, G = 16, d = new Uint8Array(N * N * 4), R = rng(4242);
+  const grids = [0, 1].map(() => Array.from({ length: G * G }, R));
+  const sm = (u) => u * u * (3 - 2 * u);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const o = (y * N + x) * 4, gx = x / N * G, gy = y / N * G, ix = Math.floor(gx), iy = Math.floor(gy), fx = sm(gx - ix), fy = sm(gy - iy);
+    grids.forEach((g, ch) => {
+      const v = (X, Y) => g[((Y + G) % G) * G + ((X + G) % G)];
+      d[o + ch] = 255 * lerp(lerp(v(ix, iy), v(ix + 1, iy), fx), lerp(v(ix, iy + 1), v(ix + 1, iy + 1), fx), fy);
+    });
+    d[o + 2] = 255 * R(); d[o + 3] = 255;
+  }
+  return d;
+}
+
+// ---------------------------------------------------------------------------
+// WebGL ASCII pass
+// ---------------------------------------------------------------------------
+const VS = `attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }`;
+const FS = `#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D uScene, uB1, uB2, uAtlas, uLut, uNoise, uMask;
+uniform vec2 uGrid, uB2px, uRes; uniform float uN, uTime, uFog, uBloom;
+vec3 tent(sampler2D s, vec2 uv, vec2 px){
+  return 0.25*(texture2D(s, uv+vec2(-.5,-.5)*px).rgb + texture2D(s, uv+vec2(.5,-.5)*px).rgb + texture2D(s, uv+vec2(-.5,.5)*px).rgb + texture2D(s, uv+vec2(.5,.5)*px).rgb); }
+void main(){
+  vec2 uv = vec2(gl_FragCoord.x / uRes.x, 1.0 - gl_FragCoord.y / uRes.y);
+  vec2 cf = uv * uGrid, cell = floor(cf), lc = cf - cell;
+  vec3 c = texture2D(uScene, (cell + 0.5) / uGrid).rgb;
+  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float petal = step(0.5, texture2D(uMask, (cell + 0.5) / uGrid).r); // petal cells use the round ramp
+  float sel = mix(l, max(c.r, max(c.g, c.b)), 0.4); // saturated reds/blues get denser glyphs
+  float jit = texture2D(uNoise, (cell + 0.5) / 64.0).b - 0.5;     // static per-cell jitter breaks the screen-door look
+  float lj = clamp(sel + jit * mix(0.05, 0.012, petal) * (1.0 - sel), 0.0, 1.0);
+  vec4 lut = texture2D(uLut, vec2((lj * 255.0 + 0.5) / 256.0, (petal + 0.5) / 2.0));
+  float idx = floor(lut.r * 255.0 / 8.0 + 0.5);
+  float ink = texture2D(uAtlas, vec2((idx + clamp(lc.x, 0.03, 0.97)) / uN, (petal + clamp(lc.y, 0.03, 0.97)) / 2.0)).r;
+  // average glyph light is matched in linear light (sparse bright dots would otherwise read too bright)
+  vec3 lin = c * c;
+  float cov = lut.g * ${COV_SCALE.toFixed(2)};
+  vec3 tint = min(lin * 0.95 / max(cov, 0.02), vec3(1.0));
+  vec3 col = ink * tint + lin * mix(0.1, 0.6, l);
+  vec3 b1 = texture2D(uB1, uv).rgb, b2 = tent(uB2, uv, uB2px);
+  vec3 bloom = b1 * b1 * 0.5 + b2 * b2 * 1.1;
+  float fy = uv.y * 1536.0;
+  float band = smoothstep(850.0, 905.0, fy) * (1.0 - smoothstep(985.0, 1040.0, fy)) * 0.2
+             + smoothstep(1205.0, 1238.0, fy) * (1.0 - smoothstep(1280.0, 1320.0, fy)) * 0.13;
+  float n = texture2D(uNoise, vec2(uv.x * 0.25 + uTime * 0.0022, uv.y * 0.875)).r * 0.65
+          + texture2D(uNoise, vec2(uv.x * 0.56 - uTime * 0.003, uv.y * 1.9 + 0.3)).g * 0.35;
+  float f = clamp(band * (0.35 + 1.1 * n) * uFog, 0.0, 1.0);
+  vec3 fogCol = vec3(0.052, 0.043, 0.099) * 0.5 + bloom * 1.5;
+  col = mix(col, fogCol, f);
+  col += bloom * uBloom * (1.0 + 2.5 * f);
+  col = col / (1.0 + col * 0.25) * 1.25;
+  col = sqrt(col);
+  float L2 = dot(col, vec3(0.2126, 0.7152, 0.0722)); col = mix(vec3(L2), col, 1.1);
+  vec2 dv = uv - 0.5; col *= 1.0 - dot(dv, dv) * 0.45;
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+let canvas = document.getElementById('v');
+let gl = null, prog = null, tex = {}, U = {}, atlas = null, ctx2d = null, glLost = false, gpuStale = false, noiseData = null;
+function initGL() {
+  const opts = { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' };
+  gl = canvas.getContext('webgl', opts);
+  if (!gl) return false;
+  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); glLost = true; paris.contextLost = (paris.contextLost || 0) + 1; stop(); }, false);
+  canvas.addEventListener('webglcontextrestored', () => { // rebuild GPU objects in place; time and scene state are kept
+    glLost = false; gpuStale = true; needsLayout = true; dirty = true; // GPU objects + all uploads wait for the next tick with a valid layout
+    if (held()) schedule(); else start();
+  }, false);
+  initGLResources();
+  return true;
+}
+function initGLResources() {
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  // canvases are premultiplied: keep it so destination-out occlusion in the bloom buffers survives upload
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  for (const u of ['uScene', 'uB1', 'uB2', 'uAtlas', 'uLut', 'uNoise', 'uMask', 'uGrid', 'uB2px', 'uRes', 'uN', 'uTime', 'uFog', 'uBloom']) U[u] = gl.getUniformLocation(prog, u);
+  tex = {};
+  ['scene', 'b1', 'b2', 'atlas', 'lut', 'noise', 'mask'].forEach((k, i) => {
+    const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t);
+    const filt = k === 'scene' || k === 'lut' || k === 'mask' ? gl.NEAREST : gl.LINEAR, wrap = k === 'noise' ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+    tex[k] = { t, unit: i };
+    gl.uniform1i(U['u' + (k === 'b1' ? 'B1' : k === 'b2' ? 'B2' : k[0].toUpperCase() + k.slice(1))], i);
+  });
+  noiseData = noiseData || buildNoise();
+  gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, tex.noise.t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 64, 64, 0, gl.RGBA, gl.UNSIGNED_BYTE, noiseData);
+}
+function glUploadStatic() {
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, tex.atlas.t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas.canvas);
+  gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, tex.lut.t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, atlas.lut);
+  // allocate dynamic textures at their sizes; per frame only texSubImage2D
+  const alloc = (k, c) => { gl.activeTexture(gl.TEXTURE0 + tex[k].unit); gl.bindTexture(gl.TEXTURE_2D, tex[k].t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c); };
+  alloc('scene', scene); alloc('b1', pyr[0].c); alloc('b2', pyr[2].c); alloc('mask', pm);
+}
+function glDraw(t) {
+  const up = (k, c) => { gl.activeTexture(gl.TEXTURE0 + tex[k].unit); gl.bindTexture(gl.TEXTURE_2D, tex[k].t); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, c); };
+  up('scene', scene); up('b1', pyr[0].c); up('b2', pyr[2].c); up('mask', pm);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.uniform2f(U.uGrid, L.cols, L.rows); gl.uniform2f(U.uRes, canvas.width, canvas.height);
+  gl.uniform2f(U.uB2px, 1 / pyr[2].c.width, 1 / pyr[2].c.height);
+  gl.uniform1f(U.uN, atlas.n); gl.uniform1f(U.uTime, t % 5000);  /* fog scroll speeds tile seamlessly at a 5000 s wrap */ gl.uniform1f(U.uFog, ambient(t)); gl.uniform1f(U.uBloom, 0.9);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// Canvas2D fallback: fillText per cell (throttled, lower density)
+function fallbackDraw(t) {
+  const { cols, rows } = L, cw = canvas.width / cols, ch = canvas.height / rows;
+  const d = sctx.getImageData(0, 0, cols, rows).data; // fallback only
+  ctx2d.globalCompositeOperation = 'source-over'; ctx2d.fillStyle = '#000'; ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+  ctx2d.font = `700 ${Math.ceil(ch * 1.05)}px ui-monospace, Menlo, Consolas, monospace`; ctx2d.textBaseline = 'top';
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    const p = (y * cols + x) * 4, r = d[p], g = d[p + 1], b = d[p + 2];
+    const l = Math.round(0.6 * (0.2126 * r + 0.7152 * g + 0.0722 * b) + 0.4 * Math.max(r, g, b)); const gi = atlas.lut[l * 4] >> 3; if (!gi) continue;
+    const k = Math.min(3, 1.25 / Math.max(atlas.lut[l * 4 + 1] / 255 * COV_SCALE / atlas.covMax, 0.06)) * 1.15;
+    ctx2d.fillStyle = `rgb(${Math.min(255, r * k) | 0},${Math.min(255, g * k) | 0},${Math.min(255, b * k) | 0})`;
+    ctx2d.fillText(atlas.chars[gi], x * cw, y * ch);
+  }
+  ctx2d.globalCompositeOperation = 'lighter'; ctx2d.globalAlpha = 0.35;
+  ctx2d.drawImage(pyr[2].c, 0, 0, canvas.width, canvas.height);
+  ctx2d.globalAlpha = 1; ctx2d.globalCompositeOperation = 'source-over';
+}
+
+// ---------------------------------------------------------------------------
+// Layout: 2:3 contain, black surround, DPR capped, grid ~240x360 desktop / ~120x180 mobile
+// ---------------------------------------------------------------------------
+let layoutKey = '', layoutValid = false; // layoutValid: the current viewport has a drawable frame (buffers may outlive it)
+function layout() { // returns true when anything that affects the picture changed
+  const vw = innerWidth, vh = innerHeight, wasValid = layoutValid;
+  layoutValid = false;
+  if (vw < 2 || vh < 2) return false;            // hidden iframe / minimised: keep the last frame, stop the clock
+  const dpr = Math.min(DPR_CAP, devicePixelRatio || 1);
+  const fw = Math.min(vw, vh * 2 / 3);
+  const maxCols = gl ? 240 : 100, target = clamp(fw / (fw < 520 ? 3.2 : 2.5), 96, maxCols);
+  // integer device px per cell; the canvas is shown at cols*cellPx/dpr CSS px, so at integer DPR (capped at 3)
+  // every glyph lands on whole device pixels; fractional DPRs (1.25, 1.5) still get a slight browser resample
+  const cellPx = Math.max(3, Math.round(fw * dpr / target));
+  let cols = Math.min(maxCols, Math.floor(fw * dpr / cellPx)); cols -= cols % 4; const rows = cols * 1.5;
+  if (cols < 16) return false;
+  layoutValid = true;
+  const cw = cols * cellPx / dpr, ch = rows * cellPx / dpr;
+  canvas.style.left = Math.round((vw - cw) / 2) + 'px'; canvas.style.top = Math.round((vh - ch) / 2) + 'px';
+  const key = `${cols}|${cellPx}|${dpr}`;
+  if (key === layoutKey) return !wasValid;        // only re-centred: no reallocation
+  layoutKey = key;
+  canvas.width = cols * cellPx; canvas.height = rows * cellPx;
+  canvas.style.width = cw + 'px'; canvas.style.height = ch + 'px';
+  if (!L || L.cols !== cols) { buildLayers(cols, rows); allocBuffers(cols, rows); }
+  if (!atlas || atlas.tile !== cellPx) { atlas = buildAtlas(cellPx); atlas.tile = cellPx; }
+  if (gl && !glLost && !gpuStale) glUploadStatic();
+  paris.grid = { cols, rows, cellPx };
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Loop: one requestAnimationFrame owner (tick); events only set flags and schedule it.
+// ---------------------------------------------------------------------------
+let running = false, rafId = 0, last = 0, time = 0, fbSkip = 0, inited = false, needsLayout = false, dirty = false;
+function render(t) {
+  const c0 = performance.now();
+  syncFlowers(t);
+  composeFrame(t);
+  if (gl) { if (!glLost && !gpuStale) glDraw(t); } else fallbackDraw(t);
+  paris.time = t;
+  paris.cpuTimes.push(performance.now() - c0); if (paris.cpuTimes.length > 600) paris.cpuTimes.shift();
+  if (!paris.ready) { paris.ready = true; document.body.classList.remove('loading'); }
+}
+function schedule() { if (!rafId) rafId = requestAnimationFrame(tick); }
+function tick(now) {
+  rafId = 0;
+  if (needsLayout) { needsLayout = false; if (layout()) dirty = true; }
+  if (!L || !layoutValid) { needsLayout = true; last = 0; schedule(); return; } // zero-size frame: no draw, no clock
+  if (gpuStale && !glLost) { initGLResources(); glUploadStatic(); gpuStale = false; dirty = true; } // deferred context restore
+  if (running) {
+    if (last) { const dt = now - last; paris.frameTimes.push(dt); if (paris.frameTimes.length > 600) paris.frameTimes.shift(); time += Math.min(dt, 100) / 1000; }
+    last = now;
+    if (gl || !(fbSkip++ & 1) || dirty) render(time); // fallback: skip whole frames (composition too) at half rate
+    schedule();
+  } else if (dirty) render(time);
+  dirty = false;
+}
+function start() { if (!inited || running || held() || document.hidden || glLost) return; running = true; last = 0; schedule(); }
+function stop() { running = false; if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } }
+function invalidate(relayout) { if (!inited) return; if (relayout) needsLayout = true; dirty = true; schedule(); }
+document.addEventListener('visibilitychange', () => { if (!inited) return; if (document.hidden) stop(); else { start(); invalidate(false); } });
+addEventListener('resize', () => invalidate(true));                     // coalesced into the next tick
+(function watchDpr() { // DPR changes (zoom, moving to another screen) do not always fire resize
+  const mq = matchMedia(`(resolution: ${devicePixelRatio || 1}dppx)`);
+  const fn = () => { offMQ(mq, fn); invalidate(true); watchDpr(); };
+  onMQ(mq, fn);
+})();
+onMQ(rmq, () => {
+  if (!inited) return;
+  if (held()) { stop(); if (seekT === null && time < LIT_T) time = LIT_T; invalidate(false); }
+  else start();
+});
+
+Promise.all([loadImg('assets/base-night.webp'), loadImg('assets/girl.webp')]).then(([b, g]) => {
+  baseImg = b; buildGirl(g); buildSprites(); buildFlowers();
+  try { if (!initGL()) gl = null; } catch (e) {
+    console.warn('WebGL unavailable, using Canvas2D', e); gl = null;
+    const c = canvas.cloneNode(false); canvas.replaceWith(c); canvas = c; // a canvas that handed out webgl cannot give 2d
+  }
+  if (!gl) ctx2d = canvas.getContext('2d', { alpha: false });
+  paris.renderer = gl ? 'webgl' : 'canvas2d';
+  if (!layout()) needsLayout = true;
+  time = seekT !== null ? seekT : rmq.matches ? LIT_T : 0;
+  restAt(Math.max(0, time - (held() ? SEEK_WARM : 0)));
+  inited = true;
+  paris.skip = (sec) => { if (!held()) time += Math.max(0, +sec || 0); }; // test hook: jump the live clock ahead
+  if (L && layoutValid) render(time);
+  start();
+}).catch((e) => { // quiet failure: screen-reader status, no visible text
+  paris.error = String(e && e.message || e || 'load failed');
+  const st = document.getElementById('status'); if (st) st.textContent = 'The Paris Night scene could not be loaded.';
+});
+})();
+</script>
+</body>
+</html>

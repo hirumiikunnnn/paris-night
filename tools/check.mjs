@@ -1,0 +1,287 @@
+// Paris Night self-check (not deployed). Run: node tools/check.mjs
+// Serves the repo through Playwright request routing (no server process), then:
+//  - screenshots ?t=0, ?t=3, ?t=8, ?t=10 and live runs into tools/shots/ (--preview also rewrites preview.png)
+//  - asserts t=0 near-black, t=3 lamps lit + tower dark, t=8 tower bright
+//  - reports p50/p95 frame time of the live run
+import { readFile, mkdir, writeFile, readdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SHOTS = path.join(ROOT, 'tools', 'shots');
+const ORIGIN = 'http://paris.test';
+
+async function findPlaywright() {
+  try { return await import('playwright'); } catch {}
+  const npx = path.join(homedir(), '.npm', '_npx');
+  const dirs = existsSync(npx) ? await readdir(npx) : [];
+  for (const d of dirs) {
+    const p = path.join(npx, d, 'node_modules', 'playwright', 'index.mjs');
+    if (!existsSync(p)) continue;
+    const pw = await import(pathToFileURL(p).href);
+    if (existsSync(pw.chromium.executablePath())) return pw;
+  }
+  throw new Error('Playwright not found: npx playwright install chromium');
+}
+
+const PREVIEW = process.argv.includes('--preview');
+const TYPES = { '.html': 'text/html', '.png': 'image/png', '.webp': 'image/webp', '.js': 'text/javascript', '.md': 'text/plain' };
+async function serve(page) {
+  await page.route(ORIGIN + '/**', async (route) => {
+    let p = decodeURIComponent(new URL(route.request().url()).pathname);
+    if (p === '/__host.html') return route.fulfill({ status: 200, contentType: 'text/html', body: '<body style="margin:0;background:#000"><iframe id="f" src="/index.html" style="width:0;height:0;border:0"></iframe></body>' });
+    if (p.endsWith('/')) p += 'index.html';
+    const file = path.join(ROOT, p);
+    if (!file.startsWith(ROOT) || !existsSync(file)) return route.fulfill({ status: 404, body: 'nf' });
+    route.fulfill({ status: 200, contentType: TYPES[path.extname(file)] || 'application/octet-stream', body: await readFile(file) });
+  });
+}
+
+// Mean / max luminance of a frame-space box (frame = 1024x1536 design space) in a screenshot.
+async function measure(page, png, boxes) {
+  return page.evaluate(async ({ b64, boxes }) => {
+    const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode();
+    const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+    const x = c.getContext('2d'); x.drawImage(img, 0, 0);
+    // frame is 2:3 contained in the screenshot
+    const s = Math.min(img.width / 1024, img.height / 1536), ox = (img.width - 1024 * s) / 2, oy = (img.height - 1536 * s) / 2;
+    const out = {};
+    for (const [k, [x0, y0, x1, y1]] of Object.entries(boxes)) {
+      const px = Math.round(ox + x0 * s), py = Math.round(oy + y0 * s), w = Math.max(1, Math.round((x1 - x0) * s)), h = Math.max(1, Math.round((y1 - y0) * s));
+      const d = x.getImageData(px, py, w, h).data; let sum = 0, mx = 0;
+      for (let i = 0; i < d.length; i += 4) { const l = (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255; sum += l; if (l > mx) mx = l; }
+      out[k] = { mean: +(sum / (d.length / 4)).toFixed(4), max: +mx.toFixed(3) };
+    }
+    return out;
+  }, { b64: png.toString('base64'), boxes });
+}
+
+// Pixels differing by more than 8/255 in any channel (GPU raster can wobble by a few levels).
+async function diffCount(page, a, b) {
+  return page.evaluate(async ([x, y]) => {
+    const load = async (b64) => { const i = new Image(); i.src = 'data:image/png;base64,' + b64; await i.decode(); const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const g = c.getContext('2d'); g.drawImage(i, 0, 0); return g.getImageData(0, 0, i.width, i.height).data; };
+    const [p, q] = [await load(x), await load(y)]; if (p.length !== q.length) return -1;
+    let n = 0; for (let i = 0; i < p.length; i += 4) if (Math.abs(p[i] - q[i]) > 8 || Math.abs(p[i + 1] - q[i + 1]) > 8 || Math.abs(p[i + 2] - q[i + 2]) > 8) n++;
+    return n;
+  }, [a.toString('base64'), b.toString('base64')]);
+}
+
+const BOX = {
+  all: [0, 0, 1024, 1536],
+  towerUpper: [478, 430, 546, 640],
+  towerMid: [450, 680, 575, 790],
+  lampL1: [204, 964, 226, 988], lampL2: [285, 961, 307, 985],
+  lampR1: [725, 962, 747, 986], lampR2: [817, 966, 839, 990],
+};
+const lampMean = (m) => (m.lampL1.mean + m.lampL2.mean + m.lampR1.mean + m.lampR2.mean) / 4;
+
+const results = [];
+const check = (name, ok, detail) => { results.push({ name, ok, detail }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}  ${detail}`); };
+async function timing(page, label) {
+  await page.evaluate(() => { paris.frameTimes.length = 0; paris.cpuTimes.length = 0; });
+  await page.waitForTimeout(4000);
+  const { ft, cpu } = await page.evaluate(() => ({ ft: [...paris.frameTimes], cpu: [...paris.cpuTimes] }));
+  console.log(`${label}: frame interval ms p50 ${pct(ft, 0.5).toFixed(2)} p95 ${pct(ft, 0.95).toFixed(2)} (n=${ft.length}); cpu ms p50 ${pct(cpu, 0.5).toFixed(2)} p95 ${pct(cpu, 0.95).toFixed(2)}`);
+  check(`${label} frame p95 < 20 ms`, ft.length > 30 && pct(ft, 0.95) < 20, `p95 ${pct(ft, 0.95).toFixed(2)} n=${ft.length}`);
+}
+const pct = (a, p) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.min(s.length - 1, Math.floor(p * s.length))] : NaN; };
+
+const pw = await findPlaywright();
+await mkdir(SHOTS, { recursive: true });
+const browser = await pw.chromium.launch({ args: ['--enable-gpu', '--ignore-gpu-blocklist', '--use-angle=default'] });
+const errors = [];
+async function open(query, { width = 720, height = 1080, dpr = 1, reducedMotion = 'no-preference' } = {}) {
+  const ctx = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: dpr, reducedMotion });
+  const page = await ctx.newPage();
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  await serve(page);
+  await page.goto(`${ORIGIN}/index.html${query}`);
+  await page.waitForFunction(() => window.paris && window.paris.ready, null, { timeout: 20000 });
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))); // frame presented
+  return { ctx, page };
+}
+
+try {
+  const held = {};
+  for (const t of [0, 3, 8]) {
+    const { ctx, page } = await open(`?t=${t}`);
+    const png = await page.screenshot({ path: path.join(SHOTS, `t${t}.png`) });
+    held[t] = await measure(page, png, BOX);
+    held[t].info = await page.evaluate(() => ({ renderer: paris.renderer, grid: paris.grid, time: paris.time }));
+    await ctx.close();
+  }
+  console.log('renderer', held[0].info.renderer, 'grid', JSON.stringify(held[0].info.grid));
+  check('t=0 near-black', held[0].all.mean < 0.02, `mean lum ${held[0].all.mean}`);
+  check('t=0 time held', held[0].info.time === 0, `paris.time ${held[0].info.time}`);
+  check('t=3 lamps lit', lampMean(held[3]) > 0.25, `lamp mean ${lampMean(held[3]).toFixed(3)}`);
+  check('t=3 tower dark', held[3].towerUpper.mean < 0.06, `tower upper mean ${held[3].towerUpper.mean}`);
+  check('t=8 tower bright', held[8].towerUpper.mean > 0.3 && held[8].towerMid.mean > 0.25, `upper ${held[8].towerUpper.mean} mid ${held[8].towerMid.mean}`);
+
+  // seek determinism: same t twice -> identical pixels
+  {
+    const a = await open('?t=8'); const pa = await a.page.screenshot(); await a.ctx.close();
+    const b = await open('?t=8'); const pb = await b.page.screenshot(); const n = await diffCount(b.page, pa, pb); await b.ctx.close();
+    check('?t=8 deterministic', n === 0, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
+  }
+
+  // reduced motion -> fully lit still
+  {
+    const { ctx, page } = await open('', { reducedMotion: 'reduce' });
+    const png = await page.screenshot({ path: path.join(SHOTS, 'reduced.png') });
+    const m = await measure(page, png, BOX);
+    check('reduced-motion lit still', m.towerUpper.mean > 0.3, `tower upper ${m.towerUpper.mean}`);
+    await ctx.close();
+  }
+
+  // preview for the repo (t=10, crisp)
+  {
+    const { ctx, page } = await open('?t=10', { width: 720, height: 1080, dpr: 2 });
+    if (PREVIEW) await page.screenshot({ path: path.join(ROOT, 'preview.png') });
+    await page.screenshot({ path: path.join(SHOTS, 't10-desktop.png') });
+    await ctx.close();
+  }
+
+  // live run: intro + steady state, frame timing, resize keeps timeline
+  {
+    const { ctx, page } = await open('', { width: 1440, height: 900 });
+    await page.waitForTimeout(9000);
+    const before = await page.evaluate(() => paris.time);
+    const g0 = await page.evaluate(() => paris.grid);
+    await page.setViewportSize({ width: 600, height: 500 });
+    await page.waitForTimeout(800);
+    const after = await page.evaluate(() => ({ t: paris.time, grid: paris.grid }));
+    check('resize changes grid, keeps timeline', after.t > before && after.grid.cols !== g0.cols, `before ${before.toFixed(2)} after ${after.t.toFixed(2)} grid ${g0.cols} -> ${after.grid.cols}`);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await timing(page, 'desktop 1440x900');
+    await page.screenshot({ path: path.join(SHOTS, 'live.png') });
+
+    // forced WebGL context loss: page must pause, restore in place and keep its timeline
+    const t1 = await page.evaluate(() => { const g = document.getElementById('v').getContext('webgl'); window.__lc = g.getExtension('WEBGL_lose_context'); window.__lc.loseContext(); return paris.time; });
+    await page.waitForTimeout(400);
+    const tLost = await page.evaluate(() => paris.time);
+    await page.evaluate(() => window.__lc.restoreContext());
+    await page.waitForTimeout(1200);
+    const ar = await page.evaluate(() => ({ t: paris.time, lost: paris.contextLost, r: paris.renderer }));
+    const png = await page.screenshot({ path: path.join(SHOTS, 'after-context-restore.png') });
+    const m = await measure(page, png, BOX);
+    check('context loss: paused while lost', Math.abs(tLost - t1) < 0.15, `t at loss ${t1.toFixed(2)}, 400 ms later ${tLost.toFixed(2)}`);
+    check('context restore keeps timeline', ar.lost === 1 && ar.t > tLost && ar.t > 8 && ar.r === 'webgl', JSON.stringify(ar));
+    check('context restore redraws lit tower', m.towerUpper.mean > 0.3, `tower upper ${m.towerUpper.mean}`);
+    await ctx.close();
+  }
+
+  // mobile timing
+  {
+    const { ctx, page } = await open('', { width: 390, height: 844, dpr: 3 });
+    await page.waitForTimeout(7000);
+    await timing(page, 'mobile 390x844@3');
+    await ctx.close();
+  }
+
+  // seek bounds: non-finite is ignored (live), long seeks are clamped and stay fast + deterministic
+  {
+    const { ctx, page } = await open('?t=NaN');
+    await page.waitForTimeout(600);
+    const t = await page.evaluate(() => paris.time);
+    check('?t=NaN ignored (runs live)', t > 0.2 && t < 5, `paris.time ${t.toFixed(2)}`);
+    await ctx.close();
+    const a = await open('?t=1e9'); const ta = await a.page.evaluate(() => ({ t: paris.time, cpu: paris.cpuTimes[0] })); const pa = await a.page.screenshot({ path: path.join(SHOTS, 'seek-600-from-1e9.png') }); await a.ctx.close();
+    const b = await open('?t=600'); const pb = await b.page.screenshot({ path: path.join(SHOTS, 'seek-600.png') }); const n = await diffCount(b.page, pa, pb); await b.ctx.close();
+    check('?t=1e9 clamped to 600', ta.t === 600, `paris.time ${ta.t}`);
+    check('long seek is fast', ta.cpu < 500, `first frame ${ta.cpu.toFixed(0)} ms`);
+    check('long seek deterministic', n === 0, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
+  }
+
+  // mobile layout sanity
+  {
+    const { ctx, page } = await open('?t=10', { width: 390, height: 844, dpr: 3 });
+    await page.screenshot({ path: path.join(SHOTS, 'mobile-t10.png') });
+    await page.screenshot({ path: path.join(SHOTS, 'after-flowers.png'), clip: { x: 0, y: 844 / 2 + 390 * 1.5 / 2 - 390 * 1.5 * (1536 - 1250) / 1536, width: 390, height: 390 * 1.5 * (1536 - 1250) / 1536 } });
+    const g = await page.evaluate(() => paris.grid);
+    check('mobile grid ~120 cols', g.cols >= 110 && g.cols <= 160, JSON.stringify(g));
+    await ctx.close();
+  }
+  check('no page errors', errors.length === 0, errors.slice(0, 3).join(' | ') || 'none');
+  // live clock keeps running past the 600 s seek limit
+  {
+    const { ctx, page } = await open('', { width: 720, height: 1080 });
+    await page.evaluate(() => paris.skip(610));
+    await page.waitForTimeout(400);
+    const a = await page.screenshot({ path: path.join(SHOTS, 'live-past-600-a.png') }); const ta = await page.evaluate(() => paris.time);
+    await page.waitForTimeout(2000);
+    const b = await page.screenshot({ path: path.join(SHOTS, 'live-past-600-b.png') }); const tb = await page.evaluate(() => paris.time);
+    const n = await diffCount(page, a, b);
+    check('live clock runs past 600 s', ta > 610 && tb > ta + 1.5 && n > 0, `t ${ta.toFixed(1)} -> ${tb.toFixed(1)}, ${n} pixels changed`);
+    await ctx.close();
+  }
+
+  // zero-size iframe that later grows: loop must recover, clock must not run without a layout
+  {
+    const ctx = await browser.newContext({ viewport: { width: 720, height: 1080 } });
+    const page = await ctx.newPage(); page.on('pageerror', (e) => errors.push(String(e)));
+    await serve(page); await page.goto(`${ORIGIN}/__host.html`);
+    await page.waitForTimeout(1500);
+    const fr = page.frames().find((f) => f.url().endsWith('/index.html'));
+    const z = await fr.evaluate(() => ({ ready: paris.ready, t: paris.time }));
+    await page.evaluate(() => { const f = document.getElementById('f'); f.style.width = '720px'; f.style.height = '1080px'; });
+    await page.waitForTimeout(1500);
+    const g = await fr.evaluate(() => ({ ready: paris.ready, t: paris.time, grid: paris.grid }));
+    check('zero-size iframe: idle, then recovers', !z.ready && z.t === 0 && g.ready && g.t > 0.5 && g.grid && g.grid.cols > 0, `zero ${JSON.stringify(z)} grown ${JSON.stringify(g)}`);
+    await page.screenshot({ path: path.join(SHOTS, 'iframe-grown.png') });
+    await ctx.close();
+  }
+  // valid -> zero-size -> context lose/restore -> valid: clock frozen while zero-size, then recovers
+  {
+    const ctx = await browser.newContext({ viewport: { width: 720, height: 1080 } });
+    const page = await ctx.newPage(); page.on('pageerror', (e) => errors.push(String(e)));
+    await serve(page); await page.goto(`${ORIGIN}/__host.html`);
+    const size = (w, h) => page.evaluate(([w, h]) => { const f = document.getElementById('f'); f.style.width = w + 'px'; f.style.height = h + 'px'; }, [w, h]);
+    await size(720, 1080); await page.waitForTimeout(1500);
+    const fr = page.frames().find((f) => f.url().endsWith('/index.html'));
+    fr.page().on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    const t0 = await fr.evaluate(() => paris.time);
+    await size(0, 0); await page.waitForTimeout(300);
+    const tz0 = await fr.evaluate(() => paris.time);
+    await fr.evaluate(() => { const g = document.getElementById('v').getContext('webgl'); window.__lc = g.getExtension('WEBGL_lose_context'); window.__lc.loseContext(); });
+    await page.waitForTimeout(300);
+    await fr.evaluate(() => window.__lc.restoreContext());
+    await page.waitForTimeout(700);
+    const tz1 = await fr.evaluate(() => paris.time);
+    await size(720, 1080); await page.waitForTimeout(1500);
+    const r = await fr.evaluate(() => ({ t: paris.time, lost: paris.contextLost, grid: paris.grid }));
+    const png = await page.screenshot({ path: path.join(SHOTS, 'zero-size-restore.png') });
+    const m = await measure(page, png, { all: [0, 0, 1024, 1536] });
+    check('zero-size + context restore: frozen, then recovers', t0 > 0.5 && Math.abs(tz1 - tz0) < 0.05 && r.t > tz1 + 1 && r.lost === 1 && m.all.mean > 0.01,
+      `t ${t0.toFixed(2)} | zero-size ${tz0.toFixed(2)} -> ${tz1.toFixed(2)} | grown ${r.t.toFixed(2)} lost=${r.lost} mean ${m.all.mean}`);
+    await ctx.close();
+  }
+} finally {
+  await browser.close();
+}
+// forced Canvas2D fallback
+{
+  const fb = await pw.chromium.launch({ args: ['--disable-webgl'] });
+  const ctx = await fb.newContext({ viewport: { width: 720, height: 1080 } });
+  const page = await ctx.newPage(); page.on('pageerror', (e) => errors.push(String(e)));
+  await serve(page); await page.goto(`${ORIGIN}/index.html?t=10`);
+  await page.waitForFunction(() => window.paris && paris.ready, null, { timeout: 20000 });
+  const png = await page.screenshot({ path: path.join(SHOTS, 'fallback-t10.png') });
+  const m = await measure(page, png, { all: [0, 0, 1024, 1536], girl: [470, 1180, 560, 1480], tower: BOX.towerUpper });
+  const r = await page.evaluate(() => paris.renderer);
+  check('fallback renders (canvas2d, not black, girl visible)', r === 'canvas2d' && m.all.mean > 0.04 && m.girl.mean > 0.08 && m.tower.mean > 0.15, `${r} all ${m.all.mean} girl ${m.girl.mean} tower ${m.tower.mean}`);
+  await fb.close();
+}
+check('no page errors (incl. fallback, iframe)', errors.length === 0, errors.slice(0, 3).join(' | ') || 'none');
+{
+  const { stat } = await import('node:fs/promises');
+  const files = ['index.html', 'assets/base-night.webp', 'assets/girl.webp'];
+  const sizes = await Promise.all(files.map(async (f) => (await stat(path.join(ROOT, f))).size));
+  console.log('page weight', files.map((f, i) => `${f} ${(sizes[i] / 1024).toFixed(1)} KB`).join(', '), `total ${(sizes.reduce((a, b) => a + b, 0) / 1024).toFixed(1)} KB`);
+}
+const failed = results.filter((r) => !r.ok);
+await writeFile(path.join(SHOTS, 'results.json'), JSON.stringify(results, null, 2));
+console.log(failed.length ? `\n${failed.length} FAILED` : '\nALL PASS');
+process.exit(failed.length ? 1 : 0);
