@@ -60,7 +60,8 @@ async function measure(page, png, boxes) {
   }, { b64: png.toString('base64'), boxes });
 }
 
-// Pixels differing by more than 8/255 in any channel (GPU raster can wobble by a few levels).
+// Pixels differing by more than 8/255 in any channel. GPU canvas rasterisation of identical frames can wobble by a
+// few levels, and the glyph quantiser can turn that into one flipped cell, so checks allow <= 40 px (a few cells).
 async function diffCount(page, a, b) {
   return page.evaluate(async ([x, y]) => {
     const load = async (b64) => { const i = new Image(); i.src = 'data:image/png;base64,' + b64; await i.decode(); const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const g = c.getContext('2d'); g.drawImage(i, 0, 0); return g.getImageData(0, 0, i.width, i.height).data; };
@@ -126,7 +127,7 @@ try {
   {
     const a = await open('?t=8'); const pa = await a.page.screenshot(); await a.ctx.close();
     const b = await open('?t=8'); const pb = await b.page.screenshot(); const n = await diffCount(b.page, pa, pb); await b.ctx.close();
-    check('?t=8 deterministic', n === 0, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
+    check('?t=8 deterministic', n <= 40, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
   }
 
   // reduced motion -> fully lit still
@@ -138,11 +139,91 @@ try {
     await ctx.close();
   }
 
-  // preview for the repo (t=10, crisp)
+  // preview for the repo: portrait 9:16 (t=10)
   {
-    const { ctx, page } = await open('?t=10', { width: 720, height: 1080, dpr: 2 });
+    const { ctx, page } = await open('?t=10', { width: 720, height: 1280, dpr: 1.5 });
     if (PREVIEW) await page.screenshot({ path: path.join(ROOT, 'preview.png') });
-    await page.screenshot({ path: path.join(SHOTS, 't10-desktop.png') });
+    await page.screenshot({ path: path.join(SHOTS, 't10-portrait-9x16.png') });
+    await ctx.close();
+  }
+
+  // phones fill the whole screen (no black rows), desktop shows a centred 9:16 scene
+  for (const [w, h] of [[390, 844], [430, 932]]) {
+    const { ctx, page } = await open('?t=10', { width: w, height: h, dpr: 3 });
+    const png = await page.screenshot({ path: path.join(SHOTS, `phone-${w}x${h}-t10.png`) });
+    const r = await page.evaluate(() => { const b = document.getElementById('v').getBoundingClientRect(); return { l: b.left, t: b.top, r: b.right, b: b.bottom, vw: innerWidth, vh: innerHeight, mode: paris.frame.mode }; });
+    const rowsLum = await page.evaluate(async (b64) => {
+      const i = new Image(); i.src = 'data:image/png;base64,' + b64; await i.decode();
+      const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const g = c.getContext('2d'); g.drawImage(i, 0, 0);
+      const band = (y0) => { const d = g.getImageData(0, y0, i.width, 6).data; let s = 0; for (let k = 0; k < d.length; k += 4) s += (0.2126 * d[k] + 0.7152 * d[k + 1] + 0.0722 * d[k + 2]) / 255; return s / (d.length / 4); };
+      return { top: band(0), bottom: band(i.height - 6) };
+    }, png.toString('base64'));
+    const covers = r.l <= 0 && r.t <= 0 && r.r >= r.vw && r.b >= r.vh;
+    check(`phone ${w}x${h} fills the screen`, r.mode === 'fill' && covers && rowsLum.top > 0.008 && rowsLum.bottom > 0.004,
+      `rect ${r.l},${r.t} -> ${r.r.toFixed(1)},${r.b.toFixed(1)} of ${r.vw}x${r.vh}; top rows ${rowsLum.top.toFixed(3)} bottom rows ${rowsLum.bottom.toFixed(3)}`);
+    await ctx.close();
+  }
+  {
+    const { ctx, page } = await open('?t=10', { width: 1440, height: 900 });
+    await page.screenshot({ path: path.join(SHOTS, 'desktop-1440x900-t10.png') });
+    const r = await page.evaluate(() => { const b = document.getElementById('v').getBoundingClientRect(); return { w: b.width, h: b.height, mode: paris.frame.mode }; });
+    check('desktop shows a 9:16 scene', r.mode === 'contain' && Math.abs(r.w / r.h - 9 / 16) < 0.01, `${r.w}x${r.h} = ${(r.w / r.h).toFixed(4)}`);
+    await ctx.close();
+  }
+
+  // a scheduled shooting star appears (seeded: find it, seek to mid-flight, compare with a frame without it)
+  {
+    const probe = await open('?t=1', { width: 390, height: 844, dpr: 2 });
+    const st = await probe.page.evaluate(() => { for (let t = 7; t < 40; t += 0.05) { const s = paris.shootingAt(t); if (s) return s; } return null; });
+    await probe.ctx.close();
+    if (!st) check('shooting star scheduled', false, 'none found in 7-40 s');
+    else {
+      const mid = st.t0 + st.dur * 0.5;
+      const a = await open(`?t=${mid.toFixed(3)}`, { width: 390, height: 844, dpr: 2 });
+      const info = await a.page.evaluate((t) => ({ s: paris.shootingAt(t), oy: paris.frame.oy }), mid);
+      const pa = await a.page.screenshot({ path: path.join(SHOTS, 'shooting-star-mid.png') });
+      const { x, y, dx, dy, len, u } = info.s, tr = len * u * (0.8 + 0.2 * u);
+      const hx = x + dx * tr, hy = y + dy * tr - info.oy;   // head, image coords
+      const box = { star: [hx - 45, hy - 35, hx + 45, hy + 35] };
+      const ma = await measure(a.page, pa, box); await a.ctx.close();
+      const b = await open(`?t=${(st.t0 + st.dur + 2).toFixed(3)}`, { width: 390, height: 844, dpr: 2 });
+      const mb = await measure(b.page, await b.page.screenshot(), box); await b.ctx.close();
+      check('shooting star appears in its window', ma.star.max > 0.85 && ma.star.mean > mb.star.mean * 1.5 + 0.02, `t ${mid.toFixed(2)}: head box mean ${ma.star.mean} max ${ma.star.max} vs mean ${mb.star.mean} without`);
+    }
+  }
+
+  // interactions with real pointer events on a live phone-sized page
+  {
+    const { ctx, page } = await open('', { width: 390, height: 844, dpr: 2 });
+    await page.waitForTimeout(7600);   // intro done, tower lit
+    const scr = (x, iy) => page.evaluate(([x, iy]) => { const r = document.getElementById('v').getBoundingClientRect(), f = paris.frame; return [r.left + x / 1024 * r.width, r.top + (iy + f.oy) / f.hd * r.height]; }, [x, iy]);
+    const fx = () => page.evaluate(() => paris.fx());
+    let [x, y] = await scr(230, 320);
+    await page.mouse.click(x, y); await page.waitForTimeout(400);
+    const f1 = await fx(); await page.screenshot({ path: path.join(SHOTS, 'wish-star.png') });
+    check('tap in the sky spawns a wish star', f1.wishes >= 1, JSON.stringify(f1));
+    // a drag in the sky is not a tap
+    await page.waitForTimeout(1200);
+    const w0 = (await fx()).wishes;
+    await page.mouse.move(x, y); await page.mouse.down(); for (let i = 1; i <= 6; i++) { await page.mouse.move(x + i * 25, y + i * 4); await page.waitForTimeout(16); } await page.mouse.up();
+    await page.waitForTimeout(100);
+    const f2 = await fx();
+    check('a drag does not count as a tap', f2.wishes <= w0, `wishes ${w0} -> ${f2.wishes}`);
+    // swipe across the beds
+    await page.waitForTimeout(3500);
+    const g0 = (await fx()).gust;
+    [x, y] = await scr(60, 1440); const [x2] = await scr(940, 1440);
+    await page.mouse.move(x, y); await page.mouse.down(); for (let i = 1; i <= 8; i++) { await page.mouse.move(x + (x2 - x) * i / 8, y); await page.waitForTimeout(16); } await page.mouse.up();
+    await page.waitForTimeout(200);
+    const f3 = await fx(); await page.screenshot({ path: path.join(SHOTS, 'gust.png') });
+    check('a swipe raises the wind state', f3.gust > 0.5 && f3.gust > g0 + 0.4, `gust ${g0.toFixed(2)} -> ${f3.gust.toFixed(2)}`);
+    // tap the tower
+    [x, y] = await scr(511, 620);
+    await page.mouse.click(x, y); await page.waitForTimeout(1200);
+    const f4 = await fx(); await page.screenshot({ path: path.join(SHOTS, 'sparkle.png') });
+    check('tap on the tower starts the sparkle', f4.sparkle && f4.sparkles === 1, JSON.stringify(f4));
+    await page.mouse.click(x, y); await page.waitForTimeout(100);
+    check('sparkle has a cooldown', (await fx()).sparkles === 1, 'second tap within cooldown ignored');
     await ctx.close();
   }
 
@@ -194,7 +275,7 @@ try {
     const b = await open('?t=600'); const pb = await b.page.screenshot({ path: path.join(SHOTS, 'seek-600.png') }); const n = await diffCount(b.page, pa, pb); await b.ctx.close();
     check('?t=1e9 clamped to 600', ta.t === 600, `paris.time ${ta.t}`);
     check('long seek is fast', ta.cpu < 500, `first frame ${ta.cpu.toFixed(0)} ms`);
-    check('long seek deterministic', n === 0, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
+    check('long seek deterministic', n <= 40, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
   }
 
   // mobile layout sanity

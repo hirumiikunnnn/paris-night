@@ -1063,7 +1063,7 @@ Promise.all([loadImg('assets/base-night.webp'), loadImg('assets/girl.webp')]).th
   paris.tap = (x, y) => tap(x, y);                                  // scene design coords (paris.frame)
   paris.swipe = (x0, x1, ms = 250) => { fxNow = performance.now() / 1000; addGust(x0, Math.sign(x1 - x0) || 1, clamp(Math.abs(x1 - x0) / ms * 0.75 * (W / L.hd), 0.25, 1.8)); invalidate(false); };
   paris.fx = () => ({ wishes: wishes.length, gust: gustLevel(), sparkle: userSparkle() > 0, sparkles, par: [par.x, par.y] });
-  paris.shootingAt = (t) => { const a = L && activeShooting(clampT(+t || 0)); return a ? { n: a[0].n, t0: a[0].t0, dur: a[0].dur, x: a[0].x, y: a[0].y, u: a[1] } : null; };
+  paris.shootingAt = (t) => { const a = L && activeShooting(clampT(+t || 0)); return a ? { n: a[0].n, t0: a[0].t0, dur: a[0].dur, x: a[0].x, y: a[0].y, dx: a[0].dx, dy: a[0].dy, len: a[0].len, u: a[1] } : null; };
   paris.skip = (sec) => { if (!held()) time += Math.max(0, +sec || 0); }; // test hook: jump the live clock ahead
   if (L && layoutValid) render(time);
   start();
