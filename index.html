@@ -270,12 +270,14 @@ let simT = 0;
 // and give the same state every time; live catch-up after a stall is bounded separately.
 function restAt(t0) { simT = t0; for (const s of stems) { s.th = s.flex * wind(s.x, t0); s.w = 0; } }
 function syncFlowers(t) {
+  const hasGust = gusts.length > 0;
+  for (const s of stems) s.g = hasGust ? gustAt(s.x) * 2.4 : 0;   // user gusts, sampled once per frame
   const win = held() ? SEEK_WARM : LIVE_CATCHUP;
   if (t < simT - 1e-9 || t - simT > win) restAt(Math.max(0, t - win));
   while (simT + SIM_DT <= t + 1e-9) {
     simT += SIM_DT;
     for (const s of stems) {
-      const target = s.flex * (wind(s.x, simT) + 0.12 * Math.sin(simT * 2.3 + s.ph));
+      const target = s.flex * (wind(s.x, simT) + 0.12 * Math.sin(simT * 2.3 + s.ph) + s.g);
       s.w += (-s.k * (s.th - target) - s.c * s.w) * SIM_DT;
       s.th += s.w * SIM_DT;
     }
@@ -537,13 +539,13 @@ function drawEmitters(ctx, t, k, ripple) { // k = layer->target scale (1 scene, 
   // tower twinkle (2-3 % of bright cells, ~80 ms) + sparkle burst / sweep
   const n = L.towerPix.length >> 1;
   if (n && prog > 0.98) {
-    const slot = Math.floor(t / 0.08), sp = sparkleAmt(t);
+    const us = userSparkle() * (rmq.matches ? 0.45 : 1.6), sp = Math.max(sparkleAmt(t), us), slot = Math.floor((us > 0 ? fxNow : t) / 0.08);
     const cnt = Math.floor(n * 0.025), cnt2 = Math.floor(n * 0.07 * sp);
     ctx.fillStyle = '#fff3c2'; ctx.globalAlpha = 0.45 * gain;
     for (let j = 0; j < cnt; j++) { const q = Math.floor(hash(slot * 131.7 + j * 1.31) * n); ctx.fillRect(L.towerPix[q * 2] * k, L.towerPix[q * 2 + 1] * k, k, k); }
     if (cnt2) {
       ctx.fillStyle = '#ffffff'; ctx.globalAlpha = 0.95;
-      const slot2 = Math.floor(t / 0.05);
+      const slot2 = Math.floor((us > 0 ? fxNow : t) / 0.05);
       for (let j = 0; j < cnt2; j++) { const q = Math.floor(hash(slot2 * 17.3 + j * 2.71 + 5) * n); ctx.fillRect(L.towerPix[q * 2] * k, L.towerPix[q * 2 + 1] * k, k * 1.2, k * 1.2); }
     }
   }
@@ -555,10 +557,10 @@ function drawGirl(ctx, t) {
   ctx.drawImage(girl.body, gx, gy, gw, gh);
   // hair: rows displaced by wind, tips move most
   const hb = girl.hair, sc = hb.height / gh, top = girl.hairTop, bot = girl.hairBot, band = 1 / L.s; // one cell per band
-  const wv = wind(G_CX, t - 0.1);
+  const gq = gustAt(G_CX), wv = wind(G_CX, t - 0.1) + gq * 1.6;
   for (let yy = top; yy < bot; yy += band) {
     const f = (yy - top) / (bot - top), lag = f * 0.35;
-    const off = (wind(G_CX, t - lag) * 14 + Math.sin(t * 2.6 - f * 4.2) * 4.5 * f + Math.sin(t * 5.3 - f * 7) * 1.5 * f) * Math.pow(f, 1.3);
+    const off = (wind(G_CX, t - lag) * 14 + gq * 24 + Math.sin(t * 2.6 - f * 4.2) * 4.5 * f + Math.sin(t * 5.3 - f * 7) * 1.5 * f) * Math.pow(f, 1.3);
     ctx.drawImage(hb, 0, yy * sc, hb.width, band * sc, gx + off, gy + yy, gw, band);
   }
   // loose strands
@@ -912,12 +914,100 @@ function placeForeground() {
 }
 
 // ---------------------------------------------------------------------------
+// Interaction: tap the sky = wish star, tap the tower = sparkle show, drag = wind gust, tilt / mouse = parallax.
+// All effects run on the real-time clock fxNow, so they never disturb the seeded scene timeline.
+// ---------------------------------------------------------------------------
+const gusts = [], GUST_V = 650, GUST_W = 230, GUST_TAU = 1.3;     // travelling pulse: px/s, width, decay s
+function gustAt(x) { // signed (+ = toward the right)
+  let g = 0;
+  for (const q of gusts) {
+    const dt = fxNow - q.t0; if (dt < 0) continue;
+    const xc = q.x0 + q.dir * GUST_V * dt;
+    g += q.dir * q.a * Math.exp(-dt / GUST_TAU) * Math.exp(-(((x - xc) / GUST_W) ** 2));
+  }
+  return g;
+}
+const gustLevel = () => gusts.reduce((m, q) => Math.max(m, q.a * Math.exp(-(fxNow - q.t0) / GUST_TAU)), 0);
+function addGust(x, dir, a) { if (rmq.matches) return; gusts.push({ t0: fxNow, x0: x, dir, a }); if (gusts.length > 10) gusts.shift(); }
+let sparkleT0 = -1e9, sparkles = 0;
+const SPARKLE_LEN = 5, SPARKLE_COOL = 8;                            // show length, seconds before it can restart
+function userSparkle() { const u = fxNow - sparkleT0; return u < 0 || u > SPARKLE_LEN ? 0 : sstep(0, 0.35, u) * (1 - sstep(SPARKLE_LEN - 0.8, SPARKLE_LEN, u)); }
+const fxActive = () => wishes.length > 0 || userSparkle() > 0 || gustLevel() > 0.01;
+const PAR_MAX = 2.2;                                                // cells, at flower depth
+let tiltOn = false, beta0 = null;
+
+function towerHit(x, iy) { const sp = iy >= 245 && iy <= 990 && towerSpan(iy); return !!sp && x > sp[0] - 16 && x < sp[1] + 16; }
+function tap(x, y) { // scene design coords
+  const iy = y - L.oy;
+  fxNow = performance.now() / 1000;
+  if (towerHit(x, iy)) {
+    if (towerProg(time) > 0.98 && fxNow - sparkleT0 > SPARKLE_COOL) { sparkleT0 = fxNow; sparkles++; }
+  } else if (iy < 840 && !rmq.matches) {
+    const side = x < W / 2 ? -1 : 1, th = 0.35 + Math.random() * 0.3; // away from the tower, downward
+    wishes.push({ t0: fxNow, x, y, dx: side * Math.cos(th), dy: Math.sin(th), len: 340, dur: 1.1, big: true });
+    if (wishes.length > 6) wishes.shift();
+  } else return;
+  invalidate(false);
+}
+function onTilt(e) {
+  if (e.gamma == null || held()) return;
+  if (beta0 == null) beta0 = e.beta;
+  beta0 += (e.beta - beta0) * 0.002;                               // slowly re-centre on how the phone is held
+  par.tx = -clamp(e.gamma / 25, -1, 1) * PAR_MAX; par.ty = -clamp((e.beta - beta0) / 25, -1, 1) * PAR_MAX;
+  tiltOn = true;
+}
+let tiltAsked = false;
+function askTilt() { // iOS 13+ needs a user gesture; elsewhere just listen
+  if (tiltAsked) return; tiltAsked = true;
+  const D = window.DeviceOrientationEvent; if (!D) return;
+  const listen = () => addEventListener('deviceorientation', onTilt, { passive: true });
+  if (typeof D.requestPermission === 'function') D.requestPermission().then((r) => { if (r === 'granted') listen(); }).catch(() => {});
+  else listen();
+}
+const ptrs = new Map();
+let lastGust = 0;
+const toScene = (e) => { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * L.hd]; };
+function bindPointer(el) {
+  el.addEventListener('pointerdown', (e) => {
+    if (!inited || !L) return;
+    askTilt();
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, t: e.timeStamp, lx: e.clientX, ly: e.clientY, lt: e.timeStamp, drag: false });
+    try { el.setPointerCapture(e.pointerId); } catch (_) { /* capture is optional */ }
+  }, { passive: true });
+  el.addEventListener('pointermove', (e) => {
+    if (!inited || !L) return;
+    const p = ptrs.get(e.pointerId);
+    if (!p) { // hover: tiny mouse parallax on desktop
+      if (e.pointerType === 'mouse' && !tiltOn && !held()) { par.tx = -((e.clientX / innerWidth) - 0.5) * 2 * PAR_MAX * 0.35; par.ty = -((e.clientY / innerHeight) - 0.5) * 2 * PAR_MAX * 0.25; }
+      return;
+    }
+    if (!p.drag && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 10) p.drag = true; // a drag never counts as a tap
+    if (p.drag) {
+      const dx = e.clientX - p.lx, dt = Math.max(8, e.timeStamp - p.lt);
+      if (e.timeStamp - lastGust > 45 && Math.abs(dx) > 1) {
+        const [sx] = toScene(e);
+        fxNow = performance.now() / 1000;
+        addGust(sx, Math.sign(dx), clamp(Math.abs(dx) / dt * 0.75, 0.25, 1.8)); lastGust = e.timeStamp;
+        invalidate(false);
+      }
+      p.lx = e.clientX; p.ly = e.clientY; p.lt = e.timeStamp;
+    }
+  }, { passive: true });
+  el.addEventListener('pointerup', (e) => {
+    const p = ptrs.get(e.pointerId); ptrs.delete(e.pointerId);
+    if (p && !p.drag && e.timeStamp - p.t < 600 && inited && L) { const [x, y] = toScene(e); tap(x, y); }
+  }, { passive: true });
+  el.addEventListener('pointercancel', (e) => ptrs.delete(e.pointerId), { passive: true });
+}
+
+// ---------------------------------------------------------------------------
 // Loop: one requestAnimationFrame owner (tick); events only set flags and schedule it.
 // ---------------------------------------------------------------------------
 let running = false, rafId = 0, last = 0, time = 0, fbSkip = 0, inited = false, needsLayout = false, dirty = false;
 function render(t) {
   const c0 = performance.now();
   fxNow = c0 / 1000;
+  while (gusts.length && fxNow - gusts[0].t0 > 6) gusts.shift();
   syncFlowers(t);
   composeFrame(t);
   if (gl) { if (!glLost && !gpuStale) glDraw(t); } else fallbackDraw(t);
@@ -931,12 +1021,13 @@ function tick(now) {
   if (needsLayout) { needsLayout = false; if (layout()) dirty = true; }
   if (!L || !layoutValid) { needsLayout = true; last = 0; schedule(); return; } // zero-size frame: no draw, no clock
   if (gpuStale && !glLost) { initGLResources(); glUploadStatic(); gpuStale = false; dirty = true; } // deferred context restore
+  if (!held()) { par.x += (par.tx - par.x) * 0.08; par.y += (par.ty - par.y) * 0.08; } else par.x = par.y = par.tx = par.ty = 0;
   if (running) {
     if (last) { const dt = now - last; paris.frameTimes.push(dt); if (paris.frameTimes.length > 600) paris.frameTimes.shift(); time += Math.min(dt, 100) / 1000; }
     last = now;
     if (gl || !(fbSkip++ & 1) || dirty) render(time); // fallback: skip whole frames (composition too) at half rate
     schedule();
-  } else if (dirty) render(time);
+  } else if (dirty || fxActive()) { render(time); if (fxActive()) schedule(); } // effects animate even over a held still
   dirty = false;
 }
 function start() { if (!inited || running || held() || document.hidden || glLost) return; running = true; last = 0; schedule(); }
@@ -967,6 +1058,11 @@ Promise.all([loadImg('assets/base-night.webp'), loadImg('assets/girl.webp')]).th
   time = seekT !== null ? seekT : rmq.matches ? LIT_T : 0;
   restAt(Math.max(0, time - (held() ? SEEK_WARM : 0)));
   inited = true;
+  bindPointer(canvas);
+  if (window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission !== 'function') askTilt();
+  paris.tap = (x, y) => tap(x, y);                                  // scene design coords (paris.frame)
+  paris.swipe = (x0, x1, ms = 250) => { fxNow = performance.now() / 1000; addGust(x0, Math.sign(x1 - x0) || 1, clamp(Math.abs(x1 - x0) / ms * 0.75 * (W / L.hd), 0.25, 1.8)); invalidate(false); };
+  paris.fx = () => ({ wishes: wishes.length, gust: gustLevel(), sparkle: userSparkle() > 0, sparkles, par: [par.x, par.y] });
   paris.shootingAt = (t) => { const a = L && activeShooting(clampT(+t || 0)); return a ? { n: a[0].n, t0: a[0].t0, dur: a[0].dur, x: a[0].x, y: a[0].y, u: a[1] } : null; };
   paris.skip = (sec) => { if (!held()) time += Math.max(0, +sec || 0); }; // test hook: jump the live clock ahead
   if (L && layoutValid) render(time);
