@@ -2,7 +2,7 @@
 
 A colour ASCII-art night scene of Paris: the Eiffel Tower lights up through light fog, street lamps glow, small figures walk by the pool, flowers sway in the wind, shooting stars cross the sky, and a girl in a beret and trench coat watches the tower while her hair blows.
 
-On a phone it fills the whole screen; on a wider screen it shows a centred 9:16 scene.
+On a phone held upright it fills the whole screen, including Safari's shorter view with its toolbars showing (on the widest of those, such as an iPhone SE, a thin strip of sky at the top is cropped). Portrait tablets show the scene at 2:3 with black at the sides; landscape screens and desktops show a centred 9:16 scene.
 
 ![Paris Night](preview.png)
 
@@ -55,7 +55,7 @@ It saves screenshots to `tools/shots/` and checks that:
 - `?t` frames are deterministic, also for very long or invalid seeks;
 - a forced WebGL context loss pauses the page and restores it without restarting the intro;
 - the p95 frame interval stays under 20 ms on a desktop and a phone-sized viewport;
-- phones are filled edge to edge, a desktop shows 9:16, a shooting star appears on schedule, and real pointer taps, drags and swipes trigger the wish star, the gust and the tower sparkle.
+- phones (including Safari-sized viewports such as 390x664 and 375x553) are filled edge to edge, a desktop shows 9:16, a shooting star appears on schedule, and emulated touch taps, drags and swipes trigger the wish star, the gust and the tower sparkle (drags, two-finger touches and `?t=` stills never do).
 
 `tools/make-assets.mjs` rebuilds `assets/` from the original images in `ref/`, which is not part of the repository.
 

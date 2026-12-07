@@ -60,8 +60,7 @@ async function measure(page, png, boxes) {
   }, { b64: png.toString('base64'), boxes });
 }
 
-// Pixels differing by more than 8/255 in any channel. GPU canvas rasterisation of identical frames can wobble by a
-// few levels, and the glyph quantiser can turn that into one flipped cell, so checks allow <= 40 px (a few cells).
+// Pixels differing by more than 8/255 in any channel (determinism checks require 0).
 async function diffCount(page, a, b) {
   return page.evaluate(async ([x, y]) => {
     const load = async (b64) => { const i = new Image(); i.src = 'data:image/png;base64,' + b64; await i.decode(); const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const g = c.getContext('2d'); g.drawImage(i, 0, 0); return g.getImageData(0, 0, i.width, i.height).data; };
@@ -95,8 +94,8 @@ const pw = await findPlaywright();
 await mkdir(SHOTS, { recursive: true });
 const browser = await pw.chromium.launch({ args: ['--enable-gpu', '--ignore-gpu-blocklist', '--use-angle=default'] });
 const errors = [];
-async function open(query, { width = 720, height = 1080, dpr = 1, reducedMotion = 'no-preference' } = {}) {
-  const ctx = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: dpr, reducedMotion });
+async function open(query, { width = 720, height = 1080, dpr = 1, reducedMotion = 'no-preference', mobile = false } = {}) {
+  const ctx = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: dpr, reducedMotion, hasTouch: mobile, isMobile: mobile });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => errors.push(String(e)));
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
@@ -127,7 +126,7 @@ try {
   {
     const a = await open('?t=8'); const pa = await a.page.screenshot(); await a.ctx.close();
     const b = await open('?t=8'); const pb = await b.page.screenshot(); const n = await diffCount(b.page, pa, pb); await b.ctx.close();
-    check('?t=8 deterministic', n <= 40, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
+    check('?t=8 deterministic', n === 0, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
   }
 
   // reduced motion -> fully lit still
@@ -148,8 +147,9 @@ try {
   }
 
   // phones fill the whole screen (no black rows), desktop shows a centred 9:16 scene
-  for (const [w, h] of [[390, 844], [430, 932]]) {
-    const { ctx, page } = await open('?t=10', { width: w, height: h, dpr: 3 });
+  // full-screen phones plus Safari's real (shorter) viewports with the toolbars showing
+  for (const [w, h] of [[390, 844], [430, 932], [390, 664], [430, 739], [375, 553], [412, 785], [360, 668]]) {
+    const { ctx, page } = await open('?t=10', { width: w, height: h, dpr: 3, mobile: true });
     const png = await page.screenshot({ path: path.join(SHOTS, `phone-${w}x${h}-t10.png`) });
     const r = await page.evaluate(() => { const b = document.getElementById('v').getBoundingClientRect(); return { l: b.left, t: b.top, r: b.right, b: b.bottom, vw: innerWidth, vh: innerHeight, mode: paris.frame.mode }; });
     const rowsLum = await page.evaluate(async (b64) => {
@@ -167,7 +167,7 @@ try {
     const { ctx, page } = await open('?t=10', { width: 1440, height: 900 });
     await page.screenshot({ path: path.join(SHOTS, 'desktop-1440x900-t10.png') });
     const r = await page.evaluate(() => { const b = document.getElementById('v').getBoundingClientRect(); return { w: b.width, h: b.height, mode: paris.frame.mode }; });
-    check('desktop shows a 9:16 scene', r.mode === 'contain' && Math.abs(r.w / r.h - 9 / 16) < 0.01, `${r.w}x${r.h} = ${(r.w / r.h).toFixed(4)}`);
+    check('desktop shows a 9:16 scene', r.mode === 'contain916' && Math.abs(r.w / r.h - 9 / 16) < 0.01, `${r.w}x${r.h} = ${(r.w / r.h).toFixed(4)}`);
     await ctx.close();
   }
 
@@ -192,38 +192,61 @@ try {
     }
   }
 
-  // interactions with real pointer events on a live phone-sized page
+  // interactions on a live phone page with touch emulation (CDP touch events drive real pointer events)
   {
-    const { ctx, page } = await open('', { width: 390, height: 844, dpr: 2 });
+    const { ctx, page } = await open('', { width: 390, height: 844, dpr: 2, mobile: true });
+    const cdp = await ctx.newCDPSession(page);
+    const touch = async (type, pts) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pts.map(([x, y], id) => ({ x, y, id })) });
+    const drag = async (x0, y0, x1, y1, steps = 8) => { await touch('touchStart', [[x0, y0]]); for (let i = 1; i <= steps; i++) { await touch('touchMove', [[x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps]]); await page.waitForTimeout(16); } await touch('touchEnd', []); };
     await page.waitForTimeout(7600);   // intro done, tower lit
     const scr = (x, iy) => page.evaluate(([x, iy]) => { const r = document.getElementById('v').getBoundingClientRect(), f = paris.frame; return [r.left + x / 1024 * r.width, r.top + (iy + f.oy) / f.hd * r.height]; }, [x, iy]);
     const fx = () => page.evaluate(() => paris.fx());
     let [x, y] = await scr(230, 320);
-    await page.mouse.click(x, y); await page.waitForTimeout(400);
+    await page.touchscreen.tap(x, y); await page.waitForTimeout(400);
     const f1 = await fx(); await page.screenshot({ path: path.join(SHOTS, 'wish-star.png') });
-    check('tap in the sky spawns a wish star', f1.wishes >= 1, JSON.stringify(f1));
-    // a drag in the sky is not a tap
-    await page.waitForTimeout(1200);
+    check('touch tap in the sky spawns a wish star', f1.wishes >= 1, JSON.stringify(f1));
+    await page.waitForTimeout(1300);
     const w0 = (await fx()).wishes;
-    await page.mouse.move(x, y); await page.mouse.down(); for (let i = 1; i <= 6; i++) { await page.mouse.move(x + i * 25, y + i * 4); await page.waitForTimeout(16); } await page.mouse.up();
+    await drag(x, y, x + 150, y + 20);
     await page.waitForTimeout(100);
-    const f2 = await fx();
-    check('a drag does not count as a tap', f2.wishes <= w0, `wishes ${w0} -> ${f2.wishes}`);
+    check('a touch drag does not count as a tap', (await fx()).wishes <= w0, `wishes ${w0} -> ${(await fx()).wishes}`);
+    // fast drag that comes back near its start: still not a tap (moved beyond the slop)
+    await touch('touchStart', [[x, y]]); await touch('touchMove', [[x + 60, y]]); await touch('touchMove', [[x + 4, y]]); await touch('touchEnd', []);
+    await page.waitForTimeout(100);
+    check('a drag released near its start is not a tap', (await fx()).wishes <= w0, `wishes ${(await fx()).wishes}`);
+    // two overlapping contacts: neither is a tap
+    await touch('touchStart', [[x, y]]); await touch('touchStart', [[x, y], [x + 80, y + 40]]); await touch('touchEnd', [[x + 80, y + 40]]); await touch('touchEnd', []);
+    await page.waitForTimeout(100);
+    check('two-finger touch is not a tap', (await fx()).wishes <= w0, `wishes ${(await fx()).wishes}`);
     // swipe across the beds
     await page.waitForTimeout(3500);
     const g0 = (await fx()).gust;
     [x, y] = await scr(60, 1440); const [x2] = await scr(940, 1440);
-    await page.mouse.move(x, y); await page.mouse.down(); for (let i = 1; i <= 8; i++) { await page.mouse.move(x + (x2 - x) * i / 8, y); await page.waitForTimeout(16); } await page.mouse.up();
+    await drag(x, y, x2, y);
     await page.waitForTimeout(200);
     const f3 = await fx(); await page.screenshot({ path: path.join(SHOTS, 'gust.png') });
     check('a swipe raises the wind state', f3.gust > 0.5 && f3.gust > g0 + 0.4, `gust ${g0.toFixed(2)} -> ${f3.gust.toFixed(2)}`);
     // tap the tower
     [x, y] = await scr(511, 620);
-    await page.mouse.click(x, y); await page.waitForTimeout(1200);
+    await page.touchscreen.tap(x, y); await page.waitForTimeout(1200);
     const f4 = await fx(); await page.screenshot({ path: path.join(SHOTS, 'sparkle.png') });
     check('tap on the tower starts the sparkle', f4.sparkle && f4.sparkles === 1, JSON.stringify(f4));
-    await page.mouse.click(x, y); await page.waitForTimeout(100);
+    await page.touchscreen.tap(x, y); await page.waitForTimeout(100);
     check('sparkle has a cooldown', (await fx()).sparkles === 1, 'second tap within cooldown ignored');
+    // tilt: synthetic deviceorientation moves the parallax target
+    await page.evaluate(() => { for (let i = 0; i < 10; i++) window.dispatchEvent(Object.assign(new Event('deviceorientation'), { alpha: 0, beta: 40, gamma: i < 1 ? 0 : 20 })); });
+    await page.waitForTimeout(800);
+    const f5 = await fx();
+    check('tilt moves the parallax', Math.abs(f5.par[0]) > 0.5, `par ${f5.par.map((v) => v.toFixed(2)).join(', ')}`);
+    await ctx.close();
+  }
+  // ?t= seeks are fixed frames: user effects are off
+  {
+    const { ctx, page } = await open('?t=10', { width: 390, height: 844, dpr: 1, mobile: true });
+    await page.evaluate(() => { paris.tap(250, paris.frame.oy + 300); paris.tap(511, paris.frame.oy + 600); paris.swipe(100, 900); });
+    await page.waitForTimeout(300);
+    const f = await page.evaluate(() => paris.fx());
+    check('?t= seek ignores user effects', f.wishes === 0 && !f.sparkle && f.gust === 0, JSON.stringify(f));
     await ctx.close();
   }
 
@@ -275,7 +298,7 @@ try {
     const b = await open('?t=600'); const pb = await b.page.screenshot({ path: path.join(SHOTS, 'seek-600.png') }); const n = await diffCount(b.page, pa, pb); await b.ctx.close();
     check('?t=1e9 clamped to 600', ta.t === 600, `paris.time ${ta.t}`);
     check('long seek is fast', ta.cpu < 500, `first frame ${ta.cpu.toFixed(0)} ms`);
-    check('long seek deterministic', n <= 40, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
+    check('long seek deterministic', n === 0, `${n} pixels differ by > 8/255${pa.equals(pb) ? ' (bit-identical)' : ''}`);
   }
 
   // mobile layout sanity
