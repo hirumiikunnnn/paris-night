@@ -633,7 +633,63 @@ function composeFrame(t) {
   let prev = em;
   for (const p of pyr) { p.x.clearRect(0, 0, p.c.width, p.c.height); p.x.imageSmoothingQuality = 'high'; p.x.drawImage(prev, 0, 0, p.c.width, p.c.height); prev = p.c; }
 }
-function drawShooting() {} // filled in with the shooting stars
+// ---------------------------------------------------------------------------
+// Shooting stars. Scheduled ones are seeded per 11.5 s slot (one every 8-15 s), so ?t= frames stay
+// deterministic; they start well left/right of the tower and travel away from it, so they never cross it.
+// Wish stars (taps) use the real-time effect clock fxNow.
+// ---------------------------------------------------------------------------
+const SHOOT_T0 = 7, SHOOT_SLOT = 11.5;
+let fxNow = 0;
+const wishes = [];
+function scheduledStar(n) {
+  const h = (k) => hash(n * 13.7 + k * 3.1 + 0.5);
+  const side = h(1) < 0.5 ? -1 : 1, th = lerp(0.3, 0.7, h(2));
+  return { n, t0: SHOOT_T0 + n * SHOOT_SLOT + h(0) * 3.5, x: side < 0 ? lerp(110, 400, h(3)) : lerp(624, 914, h(3)),
+    y: lerp(L.hd * 0.04, L.oy + 380, h(4)), dx: side * Math.cos(th), dy: Math.sin(th), len: lerp(230, 380, h(5)), dur: lerp(0.6, 1.2, h(6)), big: false };
+}
+function activeShooting(t) { // [star, progress] or null
+  if (rmq.matches || t < SHOOT_T0) return null;
+  const n = Math.floor((t - SHOOT_T0) / SHOOT_SLOT);
+  for (const m of [n, n - 1]) {
+    if (m < 0) continue;
+    const st = scheduledStar(m), u = (t - st.t0) / st.dur;
+    if (u >= 0 && u <= 1) return [st, u];
+  }
+  return null;
+}
+function drawStar(ctx, st, u, bloom) { // scene design coords
+  const env = sstep(0, 0.1, u) * (1 - sstep(0.7, 1, u));
+  if (env <= 0) return;
+  const tr = st.len * u * (0.8 + 0.2 * u), hx = st.x + st.dx * tr, hy = st.y + st.dy * tr;
+  const tl = st.len * (st.big ? 0.95 : 0.8) * Math.min(1, u * 2.2), N = 14, wb = st.big ? 9 : 6.5;
+  if (bloom) {
+    ctx.globalAlpha = env * 0.55; ctx.strokeStyle = '#9fb6ff'; ctx.lineWidth = wb * 1.6;
+    ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(hx - st.dx * tl * 0.5, hy - st.dy * tl * 0.5); ctx.stroke();
+    ctx.globalAlpha = env; ctx.fillStyle = '#eef3ff'; ctx.beginPath(); ctx.arc(hx, hy, st.big ? 14 : 9, 0, Math.PI * 2); ctx.fill();
+    return;
+  }
+  for (let i = 0; i < N; i++) { // tapered, fading trail; the ASCII pass turns it into thinning glyphs
+    const a0 = i / N, a1 = (i + 1) / N, f = 1 - a0;
+    ctx.globalAlpha = env * Math.pow(f, 1.6); ctx.lineWidth = wb * f + 0.8;
+    ctx.strokeStyle = i < 2 ? '#ffffff' : i < 6 ? '#dfe8ff' : '#a9bcff';
+    ctx.beginPath(); ctx.moveTo(hx - st.dx * tl * a0, hy - st.dy * tl * a0); ctx.lineTo(hx - st.dx * tl * a1, hy - st.dy * tl * a1); ctx.stroke();
+  }
+  ctx.globalAlpha = env; ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(hx, hy, st.big ? 5.5 : 4.2, 0, Math.PI * 2); ctx.fill();
+}
+function drawShooting(ctx, t, k) {
+  const sch = activeShooting(t);
+  if (!sch && !wishes.length) return;
+  const s = L.s * k;
+  ctx.setTransform(s, 0, 0, s, par.x * DEPTH.stars * k, par.y * DEPTH.stars * k);
+  ctx.globalCompositeOperation = 'lighter'; ctx.lineCap = 'round';
+  if (sch) drawStar(ctx, sch[0], sch[1], k < 1);
+  for (let i = wishes.length - 1; i >= 0; i--) {
+    const w = wishes[i], u = (fxNow - w.t0) / w.dur;
+    if (u > 1) { if (k === 1) wishes.splice(i, 1); continue; }
+    if (u >= 0) drawStar(ctx, w, u, k < 1);
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over'; ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
 
 // ---------------------------------------------------------------------------
 // Glyph atlas sorted by measured ink coverage + luminance LUT
@@ -861,6 +917,7 @@ function placeForeground() {
 let running = false, rafId = 0, last = 0, time = 0, fbSkip = 0, inited = false, needsLayout = false, dirty = false;
 function render(t) {
   const c0 = performance.now();
+  fxNow = c0 / 1000;
   syncFlowers(t);
   composeFrame(t);
   if (gl) { if (!glLost && !gpuStale) glDraw(t); } else fallbackDraw(t);
@@ -910,6 +967,7 @@ Promise.all([loadImg('assets/base-night.webp'), loadImg('assets/girl.webp')]).th
   time = seekT !== null ? seekT : rmq.matches ? LIT_T : 0;
   restAt(Math.max(0, time - (held() ? SEEK_WARM : 0)));
   inited = true;
+  paris.shootingAt = (t) => { const a = L && activeShooting(clampT(+t || 0)); return a ? { n: a[0].n, t0: a[0].t0, dur: a[0].dur, x: a[0].x, y: a[0].y, u: a[1] } : null; };
   paris.skip = (sec) => { if (!held()) time += Math.max(0, +sec || 0); }; // test hook: jump the live clock ahead
   if (L && layoutValid) render(time);
   start();
