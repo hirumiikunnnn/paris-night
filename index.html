@@ -7,8 +7,10 @@
 <meta name="description" content="A colour ASCII-art night in Paris: the Eiffel Tower glowing through light fog.">
 <meta name="theme-color" content="#000000">
 <style>
-  html, body { margin: 0; height: 100%; height: 100dvh; background: #000; overflow: hidden; overscroll-behavior: none; }
-  canvas { position: absolute; display: block; touch-action: none; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body { margin: 0; height: 100%; height: 100dvh; background: #000; overflow: hidden; overscroll-behavior: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  /* fixed, clipped stage: the canvas may overflow by < 1 cell; that must never widen the mobile layout viewport */
+  #stage { position: fixed; inset: 0; overflow: hidden; }
+  canvas { position: absolute; display: block; touch-action: none; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   /* faint warm glow until the first frame; no text */
   body.loading::before { content: ''; position: fixed; inset: 0; background: radial-gradient(circle at 50% 58%, rgba(255, 186, 90, 0.10), transparent 32%); animation: pulse 2.4s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: 0.35; } }
@@ -17,7 +19,7 @@
 </head>
 <body class="loading">
 <div id="status" role="status" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)"></div>
-<canvas id="v" role="img" aria-label="Colour ASCII art of Paris at night. The Eiffel Tower glows gold through light fog above a reflecting pool, street lamps and small walking figures. In the foreground a girl in a beret and trench coat, hair blowing, faces the tower between beds of swaying flowers."></canvas>
+<div id="stage"><canvas id="v" role="img" aria-label="Colour ASCII art of Paris at night. The Eiffel Tower glows gold through light fog above a reflecting pool, street lamps and small walking figures. In the foreground a girl in a beret and trench coat, hair blowing, faces the tower between beds of swaying flowers."></canvas></div>
 <script>
 (() => {
 'use strict';
@@ -49,6 +51,10 @@ const lerp = (a, b, k) => a + (b - a) * k;
 const hash = (n) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
 const noise1 = (x) => { const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return lerp(hash(i), hash(i + 1), u); };
 function rng(seed) { return () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+// GPU-accelerated Canvas2D rasterises identical frames slightly differently from run to run (4 different images in
+// 6 loads of ?t=8), which breaks ?t= determinism. Seeks therefore use CPU-backed canvases (bit-identical every
+// time); live playback keeps GPU canvases, which cost ~4.5 ms less CPU per frame here.
+const SW = { willReadFrequently: seekT !== null };
 const mk = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
 
 // ---------------------------------------------------------------------------
@@ -122,7 +128,7 @@ function buildGirl(img) {
   const R = 5, tmp = new Float32Array(w * h), B = new Float32Array(w * h);
   for (let y = 0; y < h; y++) { let acc = 0; for (let xx = -R; xx < w + R; xx++) { acc += A[y * w + clamp(xx + R, 0, w - 1)] - A[y * w + clamp(xx - R - 1, 0, w - 1)]; if (xx >= 0 && xx < w) tmp[y * w + xx] = acc / (2 * R + 1); } }
   for (let xx = 0; xx < w; xx++) { let acc = 0; for (let y = -R; y < h + R; y++) { acc += tmp[clamp(y + R, 0, h - 1) * w + xx] - tmp[clamp(y - R - 1, 0, h - 1) * w + xx]; if (y >= 0 && y < h) B[y * w + xx] = acc / (2 * R + 1); } }
-  const hairC = mk(w, h), hx = hairC.getContext('2d'), hid = hx.createImageData(w, h), hd = hid.data;
+  const hairC = mk(w, h), hx = hairC.getContext('2d', SW), hid = hx.createImageData(w, h), hd = hid.data;
   const syOf = (y) => G_SRC.y + y / s, sxOf = (xx) => G_SRC.x + xx / s;
   const HM = new Uint8Array(w * h);
   for (let y = 0; y < h; y++) for (let xx = 0; xx < w; xx++) {
@@ -182,7 +188,7 @@ const circ = (x, cx, cy, r) => { x.beginPath(); x.arc(cx, cy, r, 0, Math.PI * 2)
 function makeSprite(sp, cols) {
   const tall = sp === 'tulip' || sp === 'lavender';
   const w = sp === 'lavender' ? 28 : 64, h = tall ? 76 : 64;
-  const c = mk(w, h), x = c.getContext('2d');
+  const c = mk(w, h), x = c.getContext('2d', SW);
   const vgrad = (y0, y1, a, b) => { const g = x.createLinearGradient(0, y0, 0, y1); g.addColorStop(0, a); g.addColorStop(1, b); return g; };
   let ay = h - 6;
   if (sp === 'rose') { // layered cup
@@ -228,7 +234,7 @@ function makeSprite(sp, cols) {
   x.globalCompositeOperation = 'source-atop'; // shared light: warm upper edge, shade below
   x.fillStyle = vgrad(0, h * 0.42, 'rgba(255,224,176,0.55)', 'rgba(255,224,176,0)'); x.fillRect(0, 0, w, h);
   x.fillStyle = vgrad(h * 0.45, h, 'rgba(0,0,0,0)', 'rgba(0,0,0,0.6)'); x.fillRect(0, 0, w, h);
-  const m = mk(w, h), mx = m.getContext('2d'); mx.drawImage(c, 0, 0); mx.globalCompositeOperation = 'source-in'; mx.fillStyle = '#fff'; mx.fillRect(0, 0, w, h);
+  const m = mk(w, h), mx = m.getContext('2d', SW); mx.drawImage(c, 0, 0); mx.globalCompositeOperation = 'source-in'; mx.fillStyle = '#fff'; mx.fillRect(0, 0, w, h);
   return { c, m, w, h, ax: w / 2, ay };
 }
 const SPRITES = {};
@@ -325,7 +331,7 @@ function drawFlowers(ctx, mctx, s, front, ox, oy) { // ox/oy: grid px offset (sc
 // Static foliage mass under the flowers (grid res, rebuilt on resize).
 const BEDS = [[-10, 372, 1352], [652, 1034, 1352]];
 function buildBeds(cols, rows, s, top, by) {
-  const c = mk(cols, rows), x = c.getContext('2d'), R = rng(77);
+  const c = mk(cols, rows), x = c.getContext('2d', SW), R = rng(77);
   x.setTransform(s, 0, 0, s, 0, top);
   const greens = ['#040905', '#060e07', '#09130a', '#0c190e', '#102012', '#152816'];
   const mound = (x0, x1, top, bot, seed) => {
@@ -393,7 +399,7 @@ function buildLayers(cols, rows, sceneRows, top) { // rows = image rows; sceneRo
   const d = sx.getImageData(0, 0, cols, rows).data;
   const names = ['off', 'tower', 'pool', 'win', 'lamp'];
   const out = {}, img = {};
-  for (const n of names) { out[n] = mk(cols, rows); img[n] = out[n].getContext('2d').createImageData(cols, rows); }
+  for (const n of names) { out[n] = mk(cols, rows); img[n] = out[n].getContext('2d', SW).createImageData(cols, rows); }
   const towerPix = [];
   for (let y = 0; y < rows; y++) {
     const fy = (y + 0.5) / s, span = towerSpan(fy), pspan = poolSpan(fy), ah = archHalf(fy);
@@ -417,7 +423,7 @@ function buildLayers(cols, rows, sceneRows, top) { // rows = image rows; sceneRo
       }
     }
   }
-  for (const n of names) out[n].getContext('2d').putImageData(img[n], 0, 0);
+  for (const n of names) out[n].getContext('2d', SW).putImageData(img[n], 0, 0);
   const bot = sceneRows - rows - top;
   const sky = buildBand(img.off.data, cols, rows, top, true), terrace = buildBand(img.off.data, cols, rows, bot, false);
   // procedural stars (scene grid coords; sky band + upper image, never on the tower)
@@ -440,7 +446,7 @@ function buildLayers(cols, rows, sceneRows, top) { // rows = image rows; sceneRo
 // then eases into a horizontally smoothed colour and a gentle gradient (darker toward the zenith / ground).
 function buildBand(d, cols, rows, n, up) {
   const c = mk(cols, Math.max(1, n)); if (n <= 0) return c;
-  const x = c.getContext('2d'), id = x.createImageData(cols, n), o = id.data, R = rng(up ? 5 : 6);
+  const x = c.getContext('2d', SW), id = x.createImageData(cols, n), o = id.data, R = rng(up ? 5 : 6);
   const er = up ? 0 : rows - 1, step = up ? 1 : -1, edge = [], smooth = [];
   for (let xx = 0; xx < cols; xx++) {
     const e = [0, 0, 0], m = [0, 0, 0]; let k = 0;
@@ -472,13 +478,13 @@ function buildBand(d, cols, rows, n, up) {
 // ---------------------------------------------------------------------------
 let scene, sctx, fg, fctx, em, ectx, pm, pmctx, pyr = [];
 function allocBuffers(cols, rows) {
-  scene = mk(cols, rows); sctx = scene.getContext('2d', { alpha: false, willReadFrequently: !gl }); // fallback reads it back
-  fg = mk(cols, rows); fctx = fg.getContext('2d'); bedShade = null;
-  pm = mk(cols, rows); pmctx = pm.getContext('2d');
-  em = mk(cols >> 1, rows >> 1); ectx = em.getContext('2d');
+  scene = mk(cols, rows); sctx = scene.getContext('2d', { alpha: false, willReadFrequently: seekT !== null || !gl }); // fallback reads it back
+  fg = mk(cols, rows); fctx = fg.getContext('2d', SW); bedShade = null;
+  pm = mk(cols, rows); pmctx = pm.getContext('2d', SW);
+  em = mk(cols >> 1, rows >> 1); ectx = em.getContext('2d', SW);
   pyr = [];
   let w = cols >> 1, h = rows >> 1;
-  for (let i = 0; i < 3; i++) { w = Math.max(2, w >> 1); h = Math.max(2, h >> 1); const c = mk(w, h); pyr.push({ c, x: c.getContext('2d') }); }
+  for (let i = 0; i < 3; i++) { w = Math.max(2, w >> 1); h = Math.max(2, h >> 1); const c = mk(w, h); pyr.push({ c, x: c.getContext('2d', SW) }); }
 }
 
 // Parallax offsets (grid cells) per depth; the background is drawn with one cell of overscan so a shift never
@@ -592,9 +598,10 @@ function composeFrame(t) {
   const [sc, btx, bty] = bgMat(1);
   sctx.setTransform(sc, 0, 0, sc, btx, bty);
   sctx.globalAlpha = ambient(t);
-  sctx.drawImage(L.sky, 0, 0); sctx.drawImage(L.off, 0, top); if (L.bot > 0) sctx.drawImage(L.terrace, 0, top + ri);
+  if (top > 0) sctx.drawImage(L.sky, 0, 0);
+  sctx.drawImage(L.off, 0, top); if (L.bot > 0) sctx.drawImage(L.terrace, 0, top + ri);
   const sa = sstep(0.2, 1.4, t);
-  sctx.setTransform(1, 0, 0, 1, par.x * DEPTH.stars, par.y * DEPTH.stars);
+  sctx.setTransform(1, 0, 0, 1, Math.round(par.x * DEPTH.stars), Math.round(par.y * DEPTH.stars)); // whole cells: no smear
   if (sa > 0) for (const [x, y, b, ph, sp] of L.stars) { sctx.globalAlpha = sa * b * (0.6 + 0.4 * Math.sin(t * sp + ph)); sctx.fillStyle = '#dfe6ff'; sctx.fillRect(x, y, 1, 1); }
   sctx.globalAlpha = 1;
   drawShooting(sctx, t, 1);
@@ -682,7 +689,7 @@ function drawShooting(ctx, t, k) {
   const sch = activeShooting(t);
   if (!sch && !wishes.length) return;
   const s = L.s * k;
-  ctx.setTransform(s, 0, 0, s, par.x * DEPTH.stars * k, par.y * DEPTH.stars * k);
+  ctx.setTransform(s, 0, 0, s, Math.round(par.x * DEPTH.stars) * k, Math.round(par.y * DEPTH.stars) * k);
   ctx.globalCompositeOperation = 'lighter'; ctx.lineCap = 'round';
   if (sch) drawStar(ctx, sch[0], sch[1], k < 1);
   for (let i = wishes.length - 1; i >= 0; i--) {
@@ -864,7 +871,7 @@ function fallbackDraw(t) {
 }
 
 // ---------------------------------------------------------------------------
-// Layout: 2:3 contain, black surround, DPR capped, grid ~240x360 desktop / ~120x180 mobile
+// Layout: fill portrait phones, 2:3 contain on wider portrait screens, centred 9:16 on landscape / desktop
 // ---------------------------------------------------------------------------
 let layoutKey = '', layoutValid = false; // layoutValid: the current viewport has a drawable frame (buffers may outlive it)
 function layout() { // returns true when anything that affects the picture changed
@@ -872,10 +879,11 @@ function layout() { // returns true when anything that affects the picture chang
   layoutValid = false;
   if (vw < 2 || vh < 2) return false;            // hidden iframe / minimised: keep the last frame, stop the clock
   const dpr = Math.min(DPR_CAP, devicePixelRatio || 1);
-  // Portrait screens taller than 9:16 are filled edge to edge (full width, extra height goes to sky + terrace);
-  // anything wider shows a centred 9:16 scene with a black surround.
-  const fill = vw / vh < 9 / 16;
-  const fw = fill ? vw : Math.min(vw, vh * 9 / 16);
+  // Portrait up to 0.70 (all phones, including Safari's short viewports such as 375x553): fill edge to edge at full
+  // width; taller than 2:3 adds sky + terrace bands, slightly wider crops at most ~5 % of plain sky at the top.
+  // Wider portrait screens (tablets) contain at 2:3 with no bands; landscape / desktop shows a centred 9:16 scene.
+  const a = vw / vh, fill = a <= 0.70, mode = fill ? 'fill' : a < 1 ? 'contain23' : 'contain916';
+  const fw = fill ? vw : Math.min(vw, vh * (mode === 'contain23' ? 2 / 3 : 9 / 16));
   const maxCols = gl ? 240 : 100, target = clamp(fw / (fw < 520 ? 3.2 : 2.5), 96, maxCols);
   // integer device px per cell; the canvas is shown at cols*cellPx/dpr CSS px, so at integer DPR (capped at 3)
   // every glyph lands on whole device pixels; fractional DPRs (1.25, 1.5) still get a slight browser resample
@@ -886,11 +894,12 @@ function layout() { // returns true when anything that affects the picture chang
     rows = Math.ceil(vh * dpr / cellPx);
   } else {
     cols = Math.floor(fw * dpr / cellPx); cols -= cols & 1;
-    rows = Math.round(cols * 16 / 9);
+    rows = mode === 'contain23' ? cols * 1.5 : Math.round(cols * 16 / 9);
   }
   if (cols < 16) return false;
   layoutValid = true;
-  const ri = cols * 1.5, extra = rows - ri, top = Math.round(extra * 0.68); // most of the extra height is sky
+  // most of the extra height is sky; a negative extra (fill slightly wider than 2:3) crops sky off the top
+  const ri = cols * 1.5, extra = rows - ri, top = extra >= 0 ? Math.round(extra * 0.68) : extra;
   const cw = cols * cellPx / dpr, ch = rows * cellPx / dpr;
   canvas.style.left = Math.round((vw - cw) / 2) + 'px'; canvas.style.top = Math.round((vh - ch) / 2) + 'px';
   const key = `${cols}|${rows}|${cellPx}|${dpr}`;
@@ -903,7 +912,7 @@ function layout() { // returns true when anything that affects the picture chang
   if (!atlas || atlas.tile !== cellPx) { atlas = buildAtlas(cellPx); atlas.tile = cellPx; }
   if (gl && !glLost && !gpuStale) glUploadStatic();
   paris.grid = { cols, rows, cellPx };
-  paris.frame = { mode: fill ? 'fill' : 'contain', w: W, hd: L.hd, oy: L.oy, by: L.by };
+  paris.frame = { mode, w: W, hd: L.hd, oy: L.oy, by: L.by };
   return true;
 }
 // The terrace band deepens the foreground: beds spread down with depth, the front row and the girl move with it.
@@ -918,6 +927,7 @@ function placeForeground() {
 // All effects run on the real-time clock fxNow, so they never disturb the seeded scene timeline.
 // ---------------------------------------------------------------------------
 const gusts = [], GUST_V = 650, GUST_W = 230, GUST_TAU = 1.3;     // travelling pulse: px/s, width, decay s
+const GUST_MAX = 2;                                                // summed gust is clamped: repeated swipes can't fling stems
 function gustAt(x) { // signed (+ = toward the right)
   let g = 0;
   for (const q of gusts) {
@@ -925,22 +935,23 @@ function gustAt(x) { // signed (+ = toward the right)
     const xc = q.x0 + q.dir * GUST_V * dt;
     g += q.dir * q.a * Math.exp(-dt / GUST_TAU) * Math.exp(-(((x - xc) / GUST_W) ** 2));
   }
-  return g;
+  return clamp(g, -GUST_MAX, GUST_MAX);
 }
 const gustLevel = () => gusts.reduce((m, q) => Math.max(m, q.a * Math.exp(-(fxNow - q.t0) / GUST_TAU)), 0);
-function addGust(x, dir, a) { if (rmq.matches) return; gusts.push({ t0: fxNow, x0: x, dir, a }); if (gusts.length > 10) gusts.shift(); }
+const effectsOn = () => seekT === null;                            // ?t= seeks are fixed frames: no user effects
+function addGust(x, dir, a) { if (!effectsOn() || rmq.matches) return; gusts.push({ t0: fxNow, x0: x, dir, a }); if (gusts.length > 10) gusts.shift(); }
 let sparkleT0 = -1e9, sparkles = 0;
 const SPARKLE_LEN = 5, SPARKLE_COOL = 8;                            // show length, seconds before it can restart
 function userSparkle() { const u = fxNow - sparkleT0; return u < 0 || u > SPARKLE_LEN ? 0 : sstep(0, 0.35, u) * (1 - sstep(SPARKLE_LEN - 0.8, SPARKLE_LEN, u)); }
 const fxActive = () => wishes.length > 0 || userSparkle() > 0 || gustLevel() > 0.01;
 const PAR_MAX = 2.2;                                                // cells, at flower depth
-let tiltOn = false, beta0 = null;
 
 function towerHit(x, iy) { const sp = iy >= 245 && iy <= 990 && towerSpan(iy); return !!sp && x > sp[0] - 16 && x < sp[1] + 16; }
 function tap(x, y) { // scene design coords
+  if (!effectsOn()) return;
   const iy = y - L.oy;
   fxNow = performance.now() / 1000;
-  if (towerHit(x, iy)) {
+  if (towerHit(x, iy)) {   // reduced motion keeps a soft version (see drawEmitters)
     if (towerProg(time) > 0.98 && fxNow - sparkleT0 > SPARKLE_COOL) { sparkleT0 = fxNow; sparkles++; }
   } else if (iy < 840 && !rmq.matches) {
     const side = x < W / 2 ? -1 : 1, th = 0.35 + Math.random() * 0.3; // away from the tower, downward
@@ -949,61 +960,84 @@ function tap(x, y) { // scene design coords
   } else return;
   invalidate(false);
 }
+
+// Tilt: device axes rotated into screen axes, low-passed, re-based on rotation; x gain fades near upright where
+// gamma flips sign.
+let tiltOn = false, tiltBase = null, tiltX = 0, tiltY = 0, listening = false, tiltAsked = false;
+const screenAngle = () => (screen.orientation && typeof screen.orientation.angle === 'number' ? screen.orientation.angle : (window.orientation || 0));
 function onTilt(e) {
-  if (e.gamma == null || held()) return;
-  if (beta0 == null) beta0 = e.beta;
-  beta0 += (e.beta - beta0) * 0.002;                               // slowly re-centre on how the phone is held
-  par.tx = -clamp(e.gamma / 25, -1, 1) * PAR_MAX; par.ty = -clamp((e.beta - beta0) / 25, -1, 1) * PAR_MAX;
+  if (e.gamma == null || e.beta == null || held()) return;
+  const ang = ((screenAngle() % 360) + 360) % 360;
+  let x = e.gamma, y = e.beta;
+  if (ang === 90) { x = e.beta; y = -e.gamma; } else if (ang === 270) { x = -e.beta; y = e.gamma; } else if (ang === 180) { x = -e.gamma; y = -e.beta; }
+  if (ang === 0 || ang === 180) x *= 1 - sstep(70, 90, Math.abs(e.beta));
+  if (tiltBase == null) tiltBase = y;
+  tiltBase += (y - tiltBase) * 0.002;                               // slowly re-centre on how the phone is held
+  tiltX += (x - tiltX) * 0.25; tiltY += (y - tiltBase - tiltY) * 0.25;
+  par.tx = -clamp(tiltX / 25, -1, 1) * PAR_MAX; par.ty = -clamp(tiltY / 25, -1, 1) * PAR_MAX;
   tiltOn = true;
 }
-let tiltAsked = false;
-function askTilt() { // iOS 13+ needs a user gesture; elsewhere just listen
-  if (tiltAsked) return; tiltAsked = true;
-  const D = window.DeviceOrientationEvent; if (!D) return;
-  const listen = () => addEventListener('deviceorientation', onTilt, { passive: true });
-  if (typeof D.requestPermission === 'function') D.requestPermission().then((r) => { if (r === 'granted') listen(); }).catch(() => {});
-  else listen();
+const resetTilt = () => { tiltBase = null; tiltX = tiltY = 0; };
+if (screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', resetTilt);
+else addEventListener('orientationchange', resetTilt);
+function listenTilt() { if (!listening) { listening = true; addEventListener('deviceorientation', onTilt, { passive: true }); } }
+function askTilt() { // iOS 13+: must run inside a user activation (called from the tap's pointerup); retried until it resolves
+  const D = window.DeviceOrientationEvent;
+  if (tiltAsked || !D || typeof D.requestPermission !== 'function') return;
+  tiltAsked = true;
+  D.requestPermission().then(() => listenTilt()).catch(() => { tiltAsked = false; listenTilt(); });
 }
+
 const ptrs = new Map();
-let lastGust = 0;
+const TAP_SLOP = 10;                                               // CSS px
 const toScene = (e) => { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * L.hd]; };
 function bindPointer(el) {
   el.addEventListener('pointerdown', (e) => {
-    if (!inited || !L) return;
-    askTilt();
-    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, t: e.timeStamp, lx: e.clientX, ly: e.clientY, lt: e.timeStamp, drag: false });
+    if (!inited || !L || (e.pointerType === 'mouse' && e.button !== 0)) return;  // primary mouse button only
+    const multi = ptrs.size > 0;
+    for (const q of ptrs.values()) q.tap = false;                  // overlapping contacts are never taps
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, t: e.timeStamp, lx: e.clientX, ly: e.clientY, adx: 0, ady: 0, gt: e.timeStamp, drag: false, tap: !multi });
     try { el.setPointerCapture(e.pointerId); } catch (_) { /* capture is optional */ }
   }, { passive: true });
   el.addEventListener('pointermove', (e) => {
     if (!inited || !L) return;
-    const p = ptrs.get(e.pointerId);
-    if (!p) { // hover: tiny mouse parallax on desktop
-      if (e.pointerType === 'mouse' && !tiltOn && !held()) { par.tx = -((e.clientX / innerWidth) - 0.5) * 2 * PAR_MAX * 0.35; par.ty = -((e.clientY / innerHeight) - 0.5) * 2 * PAR_MAX * 0.25; }
+    let p = ptrs.get(e.pointerId);
+    if (p && e.pointerType === 'mouse' && e.buttons === 0) { ptrs.delete(e.pointerId); p = null; } // stale drag
+    if (!p) { // hover: subtle mouse parallax on desktop, normalised to the scene
+      if (e.pointerType === 'mouse' && !tiltOn && !held()) {
+        const r = canvas.getBoundingClientRect();
+        par.tx = -clamp(((e.clientX - r.left) / r.width - 0.5) * 2, -1, 1) * PAR_MAX * 0.35;
+        par.ty = -clamp(((e.clientY - r.top) / r.height - 0.5) * 2, -1, 1) * PAR_MAX * 0.25;
+      }
       return;
     }
-    if (!p.drag && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 10) p.drag = true; // a drag never counts as a tap
-    if (p.drag) {
-      const dx = e.clientX - p.lx, dt = Math.max(8, e.timeStamp - p.lt);
-      if (e.timeStamp - lastGust > 45 && Math.abs(dx) > 1) {
-        const [sx] = toScene(e);
-        fxNow = performance.now() / 1000;
-        addGust(sx, Math.sign(dx), clamp(Math.abs(dx) / dt * 0.75, 0.25, 1.8)); lastGust = e.timeStamp;
-        invalidate(false);
-      }
-      p.lx = e.clientX; p.ly = e.clientY; p.lt = e.timeStamp;
-    }
+    if (!p.drag && Math.hypot(e.clientX - p.x, e.clientY - p.y) > TAP_SLOP) p.drag = true; // a drag never counts as a tap
+    p.adx += e.clientX - p.lx; p.ady += e.clientY - p.ly; p.lx = e.clientX; p.ly = e.clientY;
+    if (p.drag && Math.abs(p.adx) > 6 && Math.abs(p.adx) > Math.abs(p.ady)) { // gust from the motion since the last one
+      const [sx] = toScene(e), dt = Math.max(8, e.timeStamp - p.gt);
+      fxNow = performance.now() / 1000;
+      addGust(sx, Math.sign(p.adx), clamp(Math.abs(p.adx) / dt * 0.75, 0.25, 1.8));
+      p.adx = p.ady = 0; p.gt = e.timeStamp;
+      invalidate(false);
+    } else if (Math.abs(p.ady) > 40) { p.adx = p.ady = 0; p.gt = e.timeStamp; } // mostly vertical: no gust
   }, { passive: true });
   el.addEventListener('pointerup', (e) => {
     const p = ptrs.get(e.pointerId); ptrs.delete(e.pointerId);
-    if (p && !p.drag && e.timeStamp - p.t < 600 && inited && L) { const [x, y] = toScene(e); tap(x, y); }
+    if (!p || !p.tap || p.drag || !inited || !L) return;
+    if (e.timeStamp - p.t > 600 || Math.hypot(e.clientX - p.x, e.clientY - p.y) > TAP_SLOP) return; // release far away: no tap
+    const [x, y] = toScene(e);
+    tap(x, y);
+    askTilt();                                                     // after the tap's own action, inside the activation
   }, { passive: true });
-  el.addEventListener('pointercancel', (e) => ptrs.delete(e.pointerId), { passive: true });
+  const drop = (e) => ptrs.delete(e.pointerId);
+  el.addEventListener('pointercancel', drop, { passive: true });
+  el.addEventListener('lostpointercapture', drop, { passive: true });
 }
 
 // ---------------------------------------------------------------------------
 // Loop: one requestAnimationFrame owner (tick); events only set flags and schedule it.
 // ---------------------------------------------------------------------------
-let running = false, rafId = 0, last = 0, time = 0, fbSkip = 0, inited = false, needsLayout = false, dirty = false;
+let lastTick = 0, running = false, rafId = 0, last = 0, time = 0, fbSkip = 0, inited = false, needsLayout = false, dirty = false;
 function render(t) {
   const c0 = performance.now();
   fxNow = c0 / 1000;
@@ -1021,7 +1055,10 @@ function tick(now) {
   if (needsLayout) { needsLayout = false; if (layout()) dirty = true; }
   if (!L || !layoutValid) { needsLayout = true; last = 0; schedule(); return; } // zero-size frame: no draw, no clock
   if (gpuStale && !glLost) { initGLResources(); glUploadStatic(); gpuStale = false; dirty = true; } // deferred context restore
-  if (!held()) { par.x += (par.tx - par.x) * 0.08; par.y += (par.ty - par.y) * 0.08; } else par.x = par.y = par.tx = par.ty = 0;
+  if (gl && glLost) return;                                       // nothing to show until restore schedules a frame
+  const fdt = lastTick ? Math.min(0.1, (now - lastTick) / 1000) : 0; lastTick = now;
+  if (!held()) { const k = 1 - Math.exp(-fdt / 0.18); par.x += (par.tx - par.x) * k; par.y += (par.ty - par.y) * k; } // frame-rate independent
+  else par.x = par.y = par.tx = par.ty = 0;
   if (running) {
     if (last) { const dt = now - last; paris.frameTimes.push(dt); if (paris.frameTimes.length > 600) paris.frameTimes.shift(); time += Math.min(dt, 100) / 1000; }
     last = now;
@@ -1032,7 +1069,7 @@ function tick(now) {
 }
 function start() { if (!inited || running || held() || document.hidden || glLost) return; running = true; last = 0; schedule(); }
 function stop() { running = false; if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } }
-function invalidate(relayout) { if (!inited) return; if (relayout) needsLayout = true; dirty = true; schedule(); }
+function invalidate(relayout) { if (!inited) return; if (relayout) needsLayout = true; dirty = true; if (!(gl && glLost)) schedule(); }
 document.addEventListener('visibilitychange', () => { if (!inited) return; if (document.hidden) stop(); else { start(); invalidate(false); } });
 addEventListener('resize', () => invalidate(true));                     // coalesced into the next tick
 (function watchDpr() { // DPR changes (zoom, moving to another screen) do not always fire resize
@@ -1042,7 +1079,7 @@ addEventListener('resize', () => invalidate(true));                     // coale
 })();
 onMQ(rmq, () => {
   if (!inited) return;
-  if (held()) { stop(); if (seekT === null && time < LIT_T) time = LIT_T; invalidate(false); }
+  if (held()) { stop(); wishes.length = 0; gusts.length = 0; if (seekT === null && time < LIT_T) time = LIT_T; invalidate(false); }
   else start();
 });
 
@@ -1059,7 +1096,7 @@ Promise.all([loadImg('assets/base-night.webp'), loadImg('assets/girl.webp')]).th
   restAt(Math.max(0, time - (held() ? SEEK_WARM : 0)));
   inited = true;
   bindPointer(canvas);
-  if (window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission !== 'function') askTilt();
+  if (!(window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission === 'function')) listenTilt(); // iOS asks on the first tap
   paris.tap = (x, y) => tap(x, y);                                  // scene design coords (paris.frame)
   paris.swipe = (x0, x1, ms = 250) => { fxNow = performance.now() / 1000; addGust(x0, Math.sign(x1 - x0) || 1, clamp(Math.abs(x1 - x0) / ms * 0.75 * (W / L.hd), 0.25, 1.8)); invalidate(false); };
   paris.fx = () => ({ wishes: wishes.length, gust: gustLevel(), sparkle: userSparkle() > 0, sparkles, par: [par.x, par.y] });
