@@ -45,10 +45,12 @@ async function measure(page, png, boxes) {
     const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode();
     const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
     const x = c.getContext('2d'); x.drawImage(img, 0, 0);
-    // frame is 2:3 contained in the screenshot
-    const s = Math.min(img.width / 1024, img.height / 1536), ox = (img.width - 1024 * s) / 2, oy = (img.height - 1536 * s) / 2;
+    // image coords -> screenshot px through the canvas rect and the scene frame (sky band above the image)
+    const r = document.getElementById('v').getBoundingClientRect(), f = paris.frame, dpr = img.width / innerWidth;
+    const s = r.width / 1024 * dpr, ox = r.left * dpr, oy = (r.top + f.oy / f.hd * r.height) * dpr;
     const out = {};
-    for (const [k, [x0, y0, x1, y1]] of Object.entries(boxes)) {
+    for (const [k, box] of Object.entries(boxes)) {
+      const [x0, y0, x1, y1] = box === 'all' ? [0, -f.oy, 1024, f.hd - f.oy] : box;
       const px = Math.round(ox + x0 * s), py = Math.round(oy + y0 * s), w = Math.max(1, Math.round((x1 - x0) * s)), h = Math.max(1, Math.round((y1 - y0) * s));
       const d = x.getImageData(px, py, w, h).data; let sum = 0, mx = 0;
       for (let i = 0; i < d.length; i += 4) { const l = (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255; sum += l; if (l > mx) mx = l; }
@@ -69,7 +71,7 @@ async function diffCount(page, a, b) {
 }
 
 const BOX = {
-  all: [0, 0, 1024, 1536],
+  all: 'all',
   towerUpper: [478, 430, 546, 640],
   towerMid: [450, 680, 575, 790],
   lampL1: [204, 964, 226, 988], lampL2: [285, 961, 307, 985],
@@ -253,7 +255,7 @@ try {
     await size(720, 1080); await page.waitForTimeout(1500);
     const r = await fr.evaluate(() => ({ t: paris.time, lost: paris.contextLost, grid: paris.grid }));
     const png = await page.screenshot({ path: path.join(SHOTS, 'zero-size-restore.png') });
-    const m = await measure(page, png, { all: [0, 0, 1024, 1536] });
+    const m = await measure(fr, png, { all: 'all' });
     check('zero-size + context restore: frozen, then recovers', t0 > 0.5 && Math.abs(tz1 - tz0) < 0.05 && r.t > tz1 + 1 && r.lost === 1 && m.all.mean > 0.01,
       `t ${t0.toFixed(2)} | zero-size ${tz0.toFixed(2)} -> ${tz1.toFixed(2)} | grown ${r.t.toFixed(2)} lost=${r.lost} mean ${m.all.mean}`);
     await ctx.close();
@@ -269,7 +271,7 @@ try {
   await serve(page); await page.goto(`${ORIGIN}/index.html?t=10`);
   await page.waitForFunction(() => window.paris && paris.ready, null, { timeout: 20000 });
   const png = await page.screenshot({ path: path.join(SHOTS, 'fallback-t10.png') });
-  const m = await measure(page, png, { all: [0, 0, 1024, 1536], girl: [470, 1180, 560, 1480], tower: BOX.towerUpper });
+  const m = await measure(page, png, { all: 'all', girl: [480, 1200, 550, 1500], tower: BOX.towerUpper });
   const r = await page.evaluate(() => paris.renderer);
   check('fallback renders (canvas2d, not black, girl visible)', r === 'canvas2d' && m.all.mean > 0.04 && m.girl.mean > 0.08 && m.tower.mean > 0.15, `${r} all ${m.all.mean} girl ${m.girl.mean} tower ${m.tower.mean}`);
   await fb.close();

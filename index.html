@@ -7,8 +7,8 @@
 <meta name="description" content="A colour ASCII-art night in Paris: the Eiffel Tower glowing through light fog.">
 <meta name="theme-color" content="#000000">
 <style>
-  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
-  canvas { position: absolute; display: block; }
+  html, body { margin: 0; height: 100%; height: 100dvh; background: #000; overflow: hidden; overscroll-behavior: none; }
+  canvas { position: absolute; display: block; touch-action: none; -webkit-tap-highlight-color: transparent; user-select: none; }
   /* faint warm glow until the first frame; no text */
   body.loading::before { content: ''; position: fixed; inset: 0; background: radial-gradient(circle at 50% 58%, rgba(255, 186, 90, 0.10), transparent 32%); animation: pulse 2.4s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: 0.35; } }
@@ -22,7 +22,8 @@
 (() => {
 'use strict';
 // ---------------------------------------------------------------------------
-// Design space: every coordinate below is in the 1024x1536 asset space.
+// Design space: coordinates are in the 1024x1536 asset space ("image" coords). The scene is the image plus a
+// procedural sky band above it and a terrace band below it, so it can fill any portrait screen (>= 9:16).
 // ---------------------------------------------------------------------------
 const W = 1024, H = 1536;
 const DPR_CAP = 3;
@@ -161,7 +162,7 @@ function buildGirl(img) {
   x.putImageData(id, 0, 0); hx.putImageData(hid, 0, 0);
   girl.body = c; girl.hair = hairC;
   girl.w = G_SRC.w * G_SCALE; girl.h = G_SRC.h * G_SCALE;
-  girl.x = G_CX - (512 - G_SRC.x) * G_SCALE; girl.y = G_FEET - (1399 - G_SRC.y) * G_SCALE;
+  girl.x = G_CX - (512 - G_SRC.x) * G_SCALE; girl.y = girl.y0 = G_FEET - (1399 - G_SRC.y) * G_SCALE;
   girl.hairTop = (238 - G_SRC.y) * G_SCALE; girl.hairBot = (545 - G_SRC.y) * G_SCALE; // design px from girl top
 }
 
@@ -242,7 +243,7 @@ function buildFlowers() {
     const leaves = [];
     for (let i = 0; i < 3; i++) leaves.push({ at: 0.2 + i * 0.22 + R() * 0.12, side: i & 1 ? -1 : 1, len: 9 + R() * 8 + depth * 5, ph: R() * 6.28 });
     const size = lerp(S.size[0], S.size[1], depth) * (front ? 1.25 : 1) * (0.88 + R() * 0.24);
-    stems.push({ x, y, h, sp, v: R() < 0.55 ? 0 : 1, flex: S.flex * (0.75 + R() * 0.5) * (0.7 + h / 140), k, c: 2 * zeta * Math.sqrt(k),
+    stems.push({ x, y, y0: y, depth, h, sp, v: R() < 0.55 ? 0 : 1, flex: S.flex * (0.75 + R() * 0.5) * (0.7 + h / 140), k, c: 2 * zeta * Math.sqrt(k),
       th: 0, w: 0, ph: R() * 100, size, leaves, front });
   };
   const speciesAt = (x, seed) => { const n = noise1(x * 0.011 + seed) * 0.7 + noise1(x * 0.037 + seed * 3) * 0.3; return SP_KEYS[Math.min(3, Math.floor(n * 4.4))]; };
@@ -286,7 +287,7 @@ const leaf = (p, x, y, len, wid, ca, sa) => {
   p.moveTo(x, y); p.lineTo(x + ca * len * 0.45 - sa * wid, y + sa * len * 0.45 + ca * wid);
   p.lineTo(x + ca * len, y + sa * len); p.lineTo(x + ca * len * 0.45 + sa * wid, y + sa * len * 0.45 - ca * wid); // fill closes it; explicit closePath is O(n) per call in Path2D
 };
-function drawFlowers(ctx, mctx, s, front) {
+function drawFlowers(ctx, mctx, s, front, ox, oy) { // ox/oy: grid px offset (scene top + parallax)
   const tips = [];
   ctx.lineCap = 'round';
   const stemP = new Path2D(), leafP = new Path2D(), leafHi = new Path2D();
@@ -313,17 +314,17 @@ function drawFlowers(ctx, mctx, s, front) {
   for (const [st, tx, ty, th] of tips) {
     const spr = SPRITES[st.sp][st.v], k = st.size / spr.h, rot = th * (st.sp === 'lavender' ? 0.9 : 0.55);
     const ca = Math.cos(rot) * s, sa = Math.sin(rot) * s;
-    ctx.setTransform(ca, sa, -sa, ca, tx * s, ty * s); ctx.drawImage(spr.c, -spr.ax * k, -spr.ay * k, spr.w * k, spr.h * k);
-    mctx.setTransform(ca, sa, -sa, ca, tx * s, ty * s); mctx.drawImage(spr.m, -spr.ax * k, -spr.ay * k, spr.w * k, spr.h * k);
+    ctx.setTransform(ca, sa, -sa, ca, tx * s + ox, ty * s + oy); ctx.drawImage(spr.c, -spr.ax * k, -spr.ay * k, spr.w * k, spr.h * k);
+    mctx.setTransform(ca, sa, -sa, ca, tx * s + ox, ty * s + oy); mctx.drawImage(spr.m, -spr.ax * k, -spr.ay * k, spr.w * k, spr.h * k);
   }
-  ctx.setTransform(s, 0, 0, s, 0, 0); mctx.setTransform(s, 0, 0, s, 0, 0);
+  ctx.setTransform(s, 0, 0, s, ox, oy); mctx.setTransform(s, 0, 0, s, ox, oy);
 }
 
 // Static foliage mass under the flowers (grid res, rebuilt on resize).
 const BEDS = [[-10, 372, 1352], [652, 1034, 1352]];
-function buildBeds(cols, rows, s) {
+function buildBeds(cols, rows, s, top, by) {
   const c = mk(cols, rows), x = c.getContext('2d'), R = rng(77);
-  x.setTransform(s, 0, 0, s, 0, 0);
+  x.setTransform(s, 0, 0, s, 0, top);
   const greens = ['#040905', '#060e07', '#09130a', '#0c190e', '#102012', '#152816'];
   const mound = (x0, x1, top, bot, seed) => {
     const p = new Path2D(); p.moveTo(x0, bot);
@@ -341,8 +342,9 @@ function buildBeds(cols, rows, s) {
     }
     x.restore();
   };
-  for (const [x0, x1, top] of BEDS) mound(x0, x1, top, 1536, x0 * 0.1);
-  mound(-10, G_CX - 80, 1508, 1536, 3); mound(G_CX + 80, 1034, 1508, 1536, 9);
+  const bot = H + by + 8;
+  for (const [x0, x1, t0] of BEDS) mound(x0, x1, t0 + by * 0.3, bot, x0 * 0.1);
+  mound(-10, G_CX - 80, 1508 + by, bot, 3); mound(G_CX + 80, 1034, 1508 + by, bot, 9);
   return c;
 }
 
@@ -382,7 +384,7 @@ function drawWalkers(ctx, t, light) {
 const NSTRIP = 28;
 let L = null; // { cols, rows, s, off, tower, pool, win, lamp, towerPix, stars, ign[], wdel[] }
 let baseImg = null;
-function buildLayers(cols, rows) {
+function buildLayers(cols, rows, sceneRows, top) { // rows = image rows; sceneRows = image + bands
   const s = cols / W;
   const src = mk(cols, rows), sx = src.getContext('2d', { willReadFrequently: true });
   sx.imageSmoothingQuality = 'high'; sx.drawImage(baseImg, 0, 0, cols, rows);
@@ -414,12 +416,53 @@ function buildLayers(cols, rows) {
     }
   }
   for (const n of names) out[n].getContext('2d').putImageData(img[n], 0, 0);
-  // procedural stars (sky only)
-  const R = rng(99), stars = [];
-  for (let i = 0; i < 90; i++) { const x = R() * cols, y = R() * rows * 0.5; const fy = y / s, sp = towerSpan(fy); if (sp && x / s > sp[0] - 20 && x / s < sp[1] + 20) continue; stars.push([x | 0, y | 0, 0.25 + R() * 0.6, R() * 6.28, 0.5 + R() * 2]); }
+  const bot = sceneRows - rows - top;
+  const sky = buildBand(img.off.data, cols, rows, top, true), terrace = buildBand(img.off.data, cols, rows, bot, false);
+  // procedural stars (scene grid coords; sky band + upper image, never on the tower)
+  const R = rng(99), stars = [], starRows = top + rows * 0.45;
+  for (let i = 0; i < 90 + top * 0.5; i++) {
+    const x = R() * cols, y = R() * starRows, iy = (y - top) / s, sp = towerSpan(iy);
+    const b = 0.25 + R() * 0.6, ph = R() * 6.28, f = 0.5 + R() * 2;
+    if (sp && x / s > sp[0] - 20 && x / s < sp[1] + 20) continue;
+    stars.push([x | 0, y | 0, b * (y < top ? 0.85 : 1), ph, f]);
+  }
   const ign = [], wdel = [];
   for (let i = 0; i < NSTRIP; i++) { ign.push(1.0 + (i / NSTRIP) * 1.3 + hash(i * 7.1) * 0.08); wdel.push(noise1(i * 0.3 + 4) * 0.9); } // window delays smooth across strips: no visible blocks
-  L = { cols, rows, s, ...out, towerPix, stars, ign, wdel, beds: buildBeds(cols, rows, s) };
+  const by = bot / s;
+  L = { cols, rows: sceneRows, ri: rows, top, bot, s, oy: top / s, by, hd: sceneRows / s, ...out, sky, terrace, towerPix, stars, ign, wdel,
+    beds: buildBeds(cols, sceneRows, s, top, by) };
+}
+
+// Sky band above / terrace band below the image, continuing its edge row with no seam:
+// the band row touching the image copies the edge row exactly (clamped so a star there does not streak),
+// then eases into a horizontally smoothed colour and a gentle gradient (darker toward the zenith / ground).
+function buildBand(d, cols, rows, n, up) {
+  const c = mk(cols, Math.max(1, n)); if (n <= 0) return c;
+  const x = c.getContext('2d'), id = x.createImageData(cols, n), o = id.data, R = rng(up ? 5 : 6);
+  const er = up ? 0 : rows - 1, step = up ? 1 : -1, edge = [], smooth = [];
+  for (let xx = 0; xx < cols; xx++) {
+    const e = [0, 0, 0], m = [0, 0, 0]; let k = 0;
+    for (let ch = 0; ch < 3; ch++) e[ch] = d[(er * cols + xx) * 4 + ch];
+    for (let dy = 0; dy < 4; dy++) for (let dx = -8; dx <= 8; dx++) {
+      const sx = clamp(xx + dx, 0, cols - 1), sy = er + step * dy;
+      for (let ch = 0; ch < 3; ch++) m[ch] += d[(sy * cols + sx) * 4 + ch]; k++;
+    }
+    for (let ch = 0; ch < 3; ch++) { m[ch] /= k; e[ch] = Math.min(e[ch], m[ch] * 1.2 + 2); }
+    edge.push(e); smooth.push(m);
+  }
+  for (let y = 0; y < n; y++) {
+    const v = up ? (n - 1 - y) / n : y / n;               // 0 at the seam, -> 1 away from the image
+    const blend = sstep(0, 0.08, v), dim = up ? 1 - 0.32 * sstep(0, 1, v) : 1 - 0.55 * sstep(0, 0.7, v);
+    for (let xx = 0; xx < cols; xx++) {
+      const p = (y * cols + xx) * 4, e = edge[xx], m = smooth[xx], j = (R() - 0.5) * 1.6;  // dither against banding
+      o[p] = lerp(e[0], m[0], blend) * dim * (up ? 1 - 0.12 * v : 1) + j;
+      o[p + 1] = lerp(e[1], m[1], blend) * dim + j;
+      o[p + 2] = lerp(e[2], m[2], blend) * dim * (up ? 1 + 0.04 * v : 1) + j;
+      o[p + 3] = 255;
+    }
+  }
+  x.putImageData(id, 0, 0);
+  return c;
 }
 
 // ---------------------------------------------------------------------------
@@ -436,8 +479,18 @@ function allocBuffers(cols, rows) {
   for (let i = 0; i < 3; i++) { w = Math.max(2, w >> 1); h = Math.max(2, h >> 1); const c = mk(w, h); pyr.push({ c, x: c.getContext('2d') }); }
 }
 
-function drawEmitters(ctx, t, k, ripple) { // k = layer->target scale (1 scene, 0.5 bloom)
-  const { cols, rows } = L, sw = cols / NSTRIP;
+// Parallax offsets (grid cells) per depth; the background is drawn with one cell of overscan so a shift never
+// exposes an edge. Depths: stars 0.15, background 0.35, girl 0.75, flowers 1.
+const par = { x: 0, y: 0, tx: 0, ty: 0 };
+const DEPTH = { stars: 0.15, bg: 0.35, girl: 0.75, flowers: 1 };
+function bgMat(k) { // [scale, tx, ty] for the background at target scale k (1 scene, 0.5 bloom)
+  const sc = 1 + 2 / L.cols;
+  return [sc, L.cols * k * (1 - sc) / 2 + par.x * DEPTH.bg * k, L.rows * k * (1 - sc) / 2 + par.y * DEPTH.bg * k];
+}
+function drawEmitters(ctx, t, k, ripple) { // k = layer->target scale (1 scene, 0.5 bloom); draws in image rows
+  const cols = L.cols, rows = L.ri, sw = cols / NSTRIP;
+  const [sc, btx, bty] = bgMat(k);
+  ctx.setTransform(sc, 0, 0, sc, btx, bty + L.top * k * sc);
   ctx.globalCompositeOperation = 'lighter';
   // city windows + dome
   for (let i = 0; i < NSTRIP; i++) {
@@ -494,7 +547,7 @@ function drawEmitters(ctx, t, k, ripple) { // k = layer->target scale (1 scene, 
       for (let j = 0; j < cnt2; j++) { const q = Math.floor(hash(slot2 * 17.3 + j * 2.71 + 5) * n); ctx.fillRect(L.towerPix[q * 2] * k, L.towerPix[q * 2 + 1] * k, k * 1.2, k * 1.2); }
     }
   }
-  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over'; ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
 function drawGirl(ctx, t) {
@@ -523,43 +576,53 @@ function drawGirl(ctx, t) {
 // Night falloff: flowers nearer the camera sit further from the tower light.
 let bedShade = null;
 function shadeBeds(y0, amt) {
-  if (!bedShade) { bedShade = fctx.createLinearGradient(0, 1330, 0, 1536); bedShade.addColorStop(0, 'rgba(0,0,0,0)'); bedShade.addColorStop(1, 'rgba(0,0,0,1)'); }
+  const bot = H + L.by;
+  if (!bedShade) { bedShade = fctx.createLinearGradient(0, 1330 + L.by * 0.3, 0, bot); bedShade.addColorStop(0, 'rgba(0,0,0,0)'); bedShade.addColorStop(1, 'rgba(0,0,0,1)'); }
   fctx.globalCompositeOperation = 'source-atop'; fctx.globalAlpha = amt; fctx.fillStyle = bedShade;
-  fctx.fillRect(0, y0, W, H - y0);
+  fctx.fillRect(-20, y0, W + 40, bot - y0 + 20);
   fctx.globalCompositeOperation = 'source-over'; fctx.globalAlpha = 1;
 }
 function composeFrame(t) {
-  const { cols, rows, s } = L;
+  const { cols, rows, s, top, ri } = L;
   sctx.setTransform(1, 0, 0, 1, 0, 0);
   sctx.globalCompositeOperation = 'source-over'; sctx.globalAlpha = 1;
   sctx.fillStyle = '#000'; sctx.fillRect(0, 0, cols, rows);
-  sctx.globalAlpha = ambient(t); sctx.drawImage(L.off, 0, 0);
+  const [sc, btx, bty] = bgMat(1);
+  sctx.setTransform(sc, 0, 0, sc, btx, bty);
+  sctx.globalAlpha = ambient(t);
+  sctx.drawImage(L.sky, 0, 0); sctx.drawImage(L.off, 0, top); if (L.bot > 0) sctx.drawImage(L.terrace, 0, top + ri);
   const sa = sstep(0.2, 1.4, t);
+  sctx.setTransform(1, 0, 0, 1, par.x * DEPTH.stars, par.y * DEPTH.stars);
   if (sa > 0) for (const [x, y, b, ph, sp] of L.stars) { sctx.globalAlpha = sa * b * (0.6 + 0.4 * Math.sin(t * sp + ph)); sctx.fillStyle = '#dfe6ff'; sctx.fillRect(x, y, 1, 1); }
   sctx.globalAlpha = 1;
+  drawShooting(sctx, t, 1);
   drawEmitters(sctx, t, 1, true);
-  // mid-ground walkers
-  sctx.setTransform(s, 0, 0, s, 0, 0); drawWalkers(sctx, t, ambient(t)); sctx.setTransform(1, 0, 0, 1, 0, 0);
+  // mid-ground walkers (image coords, background depth)
+  sctx.setTransform(sc * s, 0, 0, sc * s, btx, bty + top * sc); drawWalkers(sctx, t, ambient(t)); sctx.setTransform(1, 0, 0, 1, 0, 0);
   // foreground (flower beds, girl, front row) in its own layer so the intro can dim it
+  const fx = par.x * DEPTH.flowers, fy = top + par.y * DEPTH.flowers, gxo = par.x * DEPTH.girl, gyo = top + par.y * DEPTH.girl;
   fctx.setTransform(1, 0, 0, 1, 0, 0); fctx.clearRect(0, 0, cols, rows);
-  fctx.setTransform(s, 0, 0, s, 0, 0);
   pmctx.setTransform(1, 0, 0, 1, 0, 0); pmctx.globalCompositeOperation = 'source-over'; pmctx.fillStyle = '#000'; pmctx.fillRect(0, 0, cols, rows);
-  pmctx.setTransform(s, 0, 0, s, 0, 0);
-  fctx.drawImage(L.beds, 0, 0, cols / s, rows / s);
-  drawFlowers(fctx, pmctx, s, false); shadeBeds(1330, 0.5);
+  fctx.drawImage(L.beds, fx, fy - top);
+  fctx.setTransform(s, 0, 0, s, fx, fy); pmctx.setTransform(s, 0, 0, s, fx, fy);
+  drawFlowers(fctx, pmctx, s, false, fx, fy); shadeBeds(1330 + L.by * 0.3, 0.5);
+  fctx.setTransform(s, 0, 0, s, gxo, gyo); pmctx.setTransform(s, 0, 0, s, gxo, gyo);
   drawGirl(fctx, t);
   pmctx.globalCompositeOperation = 'destination-out'; pmctx.drawImage(girl.body, girl.x, girl.y, girl.w, girl.h); pmctx.globalCompositeOperation = 'source-over';
-  drawFlowers(fctx, pmctx, s, true); shadeBeds(1490, 0.35);
+  fctx.setTransform(s, 0, 0, s, fx, fy); pmctx.setTransform(s, 0, 0, s, fx, fy);
+  drawFlowers(fctx, pmctx, s, true, fx, fy); shadeBeds(1490 + L.by * 0.85, 0.35);
   fctx.setTransform(1, 0, 0, 1, 0, 0);
   const fl = fgLight(t);
   if (fl < 1) { fctx.globalCompositeOperation = 'source-atop'; fctx.globalAlpha = 1 - fl; fctx.fillStyle = '#000'; fctx.fillRect(0, 0, cols, rows); fctx.globalCompositeOperation = 'source-over'; fctx.globalAlpha = 1; }
   sctx.drawImage(fg, 0, 0);
   // bloom source: emitters only, at half res, foreground partly occluding
+  ectx.setTransform(1, 0, 0, 1, 0, 0);
   ectx.globalCompositeOperation = 'source-over'; ectx.globalAlpha = 1; ectx.fillStyle = '#000'; ectx.fillRect(0, 0, em.width, em.height);
   drawEmitters(ectx, t, 0.5, false);
+  drawShooting(ectx, t, 0.5);
   { // soften the glare locally behind her head and shoulders so her rim light reads
     const rr = girl.w * 1.15;
-    ectx.setTransform(s * 0.5, 0, 0, s * 0.75, G_CX * s * 0.5, (girl.y + girl.h * 0.2) * s * 0.5);
+    ectx.setTransform(s * 0.5, 0, 0, s * 0.75, (G_CX * s + gxo) * 0.5, ((girl.y + girl.h * 0.2) * s + gyo) * 0.5);
     const g = ectx.createRadialGradient(0, 0, 0, 0, 0, rr); g.addColorStop(0, 'rgba(0,0,0,0.8)'); g.addColorStop(1, 'rgba(0,0,0,0)');
     ectx.globalCompositeOperation = 'destination-out'; ectx.fillStyle = g; ectx.fillRect(-rr, -rr, rr * 2, rr * 2);
     ectx.setTransform(1, 0, 0, 1, 0, 0);
@@ -570,6 +633,7 @@ function composeFrame(t) {
   let prev = em;
   for (const p of pyr) { p.x.clearRect(0, 0, p.c.width, p.c.height); p.x.imageSmoothingQuality = 'high'; p.x.drawImage(prev, 0, 0, p.c.width, p.c.height); prev = p.c; }
 }
+function drawShooting() {} // filled in with the shooting stars
 
 // ---------------------------------------------------------------------------
 // Glyph atlas sorted by measured ink coverage + luminance LUT
@@ -628,7 +692,7 @@ precision highp float;
 precision mediump float;
 #endif
 uniform sampler2D uScene, uB1, uB2, uAtlas, uLut, uNoise, uMask;
-uniform vec2 uGrid, uB2px, uRes; uniform float uN, uTime, uFog, uBloom;
+uniform vec2 uGrid, uB2px, uRes, uFrameY; uniform float uN, uTime, uFog, uBloom; // uFrameY = (scene height, image top) in design px
 vec3 tent(sampler2D s, vec2 uv, vec2 px){
   return 0.25*(texture2D(s, uv+vec2(-.5,-.5)*px).rgb + texture2D(s, uv+vec2(.5,-.5)*px).rgb + texture2D(s, uv+vec2(-.5,.5)*px).rgb + texture2D(s, uv+vec2(.5,.5)*px).rgb); }
 void main(){
@@ -650,7 +714,7 @@ void main(){
   vec3 col = ink * tint + lin * mix(0.1, 0.6, l);
   vec3 b1 = texture2D(uB1, uv).rgb, b2 = tent(uB2, uv, uB2px);
   vec3 bloom = b1 * b1 * 0.5 + b2 * b2 * 1.1;
-  float fy = uv.y * 1536.0;
+  float fy = uv.y * uFrameY.x - uFrameY.y; // image y
   float band = smoothstep(850.0, 905.0, fy) * (1.0 - smoothstep(985.0, 1040.0, fy)) * 0.2
              + smoothstep(1205.0, 1238.0, fy) * (1.0 - smoothstep(1280.0, 1320.0, fy)) * 0.13;
   float n = texture2D(uNoise, vec2(uv.x * 0.25 + uTime * 0.0022, uv.y * 0.875)).r * 0.65
@@ -690,7 +754,7 @@ function initGLResources() {
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
   const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-  for (const u of ['uScene', 'uB1', 'uB2', 'uAtlas', 'uLut', 'uNoise', 'uMask', 'uGrid', 'uB2px', 'uRes', 'uN', 'uTime', 'uFog', 'uBloom']) U[u] = gl.getUniformLocation(prog, u);
+  for (const u of ['uScene', 'uB1', 'uB2', 'uAtlas', 'uLut', 'uNoise', 'uMask', 'uGrid', 'uB2px', 'uRes', 'uN', 'uTime', 'uFog', 'uBloom', 'uFrameY']) U[u] = gl.getUniformLocation(prog, u);
   tex = {};
   ['scene', 'b1', 'b2', 'atlas', 'lut', 'noise', 'mask'].forEach((k, i) => {
     const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t);
@@ -719,7 +783,7 @@ function glDraw(t) {
   gl.viewport(0, 0, canvas.width, canvas.height);
   gl.uniform2f(U.uGrid, L.cols, L.rows); gl.uniform2f(U.uRes, canvas.width, canvas.height);
   gl.uniform2f(U.uB2px, 1 / pyr[2].c.width, 1 / pyr[2].c.height);
-  gl.uniform1f(U.uN, atlas.n); gl.uniform1f(U.uTime, t % 5000);  /* fog scroll speeds tile seamlessly at a 5000 s wrap */ gl.uniform1f(U.uFog, ambient(t)); gl.uniform1f(U.uBloom, 0.9);
+  gl.uniform1f(U.uN, atlas.n); gl.uniform1f(U.uTime, t % 5000);  /* fog scroll speeds tile seamlessly at a 5000 s wrap */ gl.uniform1f(U.uFog, ambient(t)); gl.uniform1f(U.uBloom, 0.9); gl.uniform2f(U.uFrameY, L.hd, L.oy);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
 
@@ -750,26 +814,45 @@ function layout() { // returns true when anything that affects the picture chang
   layoutValid = false;
   if (vw < 2 || vh < 2) return false;            // hidden iframe / minimised: keep the last frame, stop the clock
   const dpr = Math.min(DPR_CAP, devicePixelRatio || 1);
-  const fw = Math.min(vw, vh * 2 / 3);
+  // Portrait screens taller than 9:16 are filled edge to edge (full width, extra height goes to sky + terrace);
+  // anything wider shows a centred 9:16 scene with a black surround.
+  const fill = vw / vh < 9 / 16;
+  const fw = fill ? vw : Math.min(vw, vh * 9 / 16);
   const maxCols = gl ? 240 : 100, target = clamp(fw / (fw < 520 ? 3.2 : 2.5), 96, maxCols);
   // integer device px per cell; the canvas is shown at cols*cellPx/dpr CSS px, so at integer DPR (capped at 3)
   // every glyph lands on whole device pixels; fractional DPRs (1.25, 1.5) still get a slight browser resample
   const cellPx = Math.max(3, Math.round(fw * dpr / target));
-  let cols = Math.min(maxCols, Math.floor(fw * dpr / cellPx)); cols -= cols % 4; const rows = cols * 1.5;
+  let cols, rows;
+  if (fill) { // cover: round the grid up, overflow (< 1 cell per edge) is cropped by the viewport
+    cols = Math.ceil(vw * dpr / cellPx); cols += cols & 1;
+    rows = Math.ceil(vh * dpr / cellPx);
+  } else {
+    cols = Math.floor(fw * dpr / cellPx); cols -= cols & 1;
+    rows = Math.round(cols * 16 / 9);
+  }
   if (cols < 16) return false;
   layoutValid = true;
+  const ri = cols * 1.5, extra = rows - ri, top = Math.round(extra * 0.68); // most of the extra height is sky
   const cw = cols * cellPx / dpr, ch = rows * cellPx / dpr;
   canvas.style.left = Math.round((vw - cw) / 2) + 'px'; canvas.style.top = Math.round((vh - ch) / 2) + 'px';
-  const key = `${cols}|${cellPx}|${dpr}`;
+  const key = `${cols}|${rows}|${cellPx}|${dpr}`;
   if (key === layoutKey) return !wasValid;        // only re-centred: no reallocation
   layoutKey = key;
   canvas.width = cols * cellPx; canvas.height = rows * cellPx;
   canvas.style.width = cw + 'px'; canvas.style.height = ch + 'px';
-  if (!L || L.cols !== cols) { buildLayers(cols, rows); allocBuffers(cols, rows); }
+  buildLayers(cols, ri, rows, top); allocBuffers(cols, rows);
+  placeForeground();
   if (!atlas || atlas.tile !== cellPx) { atlas = buildAtlas(cellPx); atlas.tile = cellPx; }
   if (gl && !glLost && !gpuStale) glUploadStatic();
   paris.grid = { cols, rows, cellPx };
+  paris.frame = { mode: fill ? 'fill' : 'contain', w: W, hd: L.hd, oy: L.oy, by: L.by };
   return true;
+}
+// The terrace band deepens the foreground: beds spread down with depth, the front row and the girl move with it.
+function placeForeground() {
+  const by = L.by;
+  for (const st of stems) st.y = st.y0 + (st.front ? by : by * (0.3 + 0.62 * st.depth));
+  girl.y = girl.y0 + by * 0.6;
 }
 
 // ---------------------------------------------------------------------------
